@@ -80,7 +80,7 @@ impl AppServerSession {
             config
                 .config
                 .model_provider
-                .unwrap_or_else(|| codex_model_provider_info::DEFAULT_PROVIDER_ID.to_string())
+                .unwrap_or_else(|| codex_model_provider_info::default_provider_id().to_string())
         }))
     }
 }

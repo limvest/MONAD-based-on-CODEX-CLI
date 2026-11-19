@@ -50,7 +50,7 @@ pub(super) async fn record_start(
             env!("CARGO_PKG_VERSION"),
             /*service_name_override*/ None,
             // Off unless the user turns it on: these events go to OpenAI, not to our service.
-            /*default_analytics_enabled*/ false,
+            codex_model_provider_info::upstream_defaults(),
         )
     })) else {
         return;

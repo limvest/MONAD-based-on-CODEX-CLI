@@ -92,7 +92,7 @@ impl AppServerSession {
         let provider = config
             .model_provider
             .as_deref()
-            .unwrap_or(codex_model_provider_info::DEFAULT_PROVIDER_ID);
+            .unwrap_or(codex_model_provider_info::default_provider_id());
         // The default can change between the two reads. Only apply compatible capabilities.
         let auth_mismatch = built_in_model_providers(/*openai_base_url*/ None)
             .get(provider)

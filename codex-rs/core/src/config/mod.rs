@@ -101,7 +101,7 @@ use codex_mcp::ResolvedMcpCatalog;
 use codex_model_provider::ChatgptBaseUrl;
 use codex_model_provider::DEFAULT_CHATGPT_BASE_URL;
 use codex_model_provider::ProviderCapabilities;
-use codex_model_provider_info::DEFAULT_PROVIDER_ID;
+use codex_model_provider_info::default_provider_id;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::GatewayOAuthConfig;
 use codex_model_provider_info::LEGACY_OLLAMA_CHAT_PROVIDER_ID;
@@ -4224,7 +4224,7 @@ impl Config {
         let model_provider_id = config_layer_stack.required_model_provider().map(str::to_string)
             .or(model_provider)
             .or(cfg.model_provider)
-            .unwrap_or_else(|| DEFAULT_PROVIDER_ID.to_string());
+            .unwrap_or_else(|| default_provider_id().to_string());
         let model_provider = model_providers
             .get(&model_provider_id)
             .ok_or_else(|| {
@@ -4972,7 +4972,7 @@ impl Config {
                 .as_ref()
                 .and_then(|feedback| feedback.enabled)
                 // Off unless the user turns it on: reports are uploaded to OpenAI.
-                .unwrap_or(false),
+                .unwrap_or_else(codex_model_provider_info::upstream_defaults),
             tool_suggest,
             tui_notifications: cfg
                 .tui
