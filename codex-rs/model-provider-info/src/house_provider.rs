@@ -8,10 +8,12 @@ use crate::ModelProviderInfo;
 use crate::OPENAI_PROVIDER_ID;
 use crate::WireApi;
 
+/// What the product is called on screen.
+pub const PRODUCT_NAME: &str = "MONAD";
 /// Provider id, as written in `config.toml` (`model_provider = "..."`) and in saved sessions.
-pub const HOUSE_PROVIDER_ID: &str = "aigate";
+pub const HOUSE_PROVIDER_ID: &str = "monad";
 /// Display name. Must differ from the names upstream gives special treatment ("OpenAI", ...).
-pub const HOUSE_PROVIDER_NAME: &str = "aigate";
+pub const HOUSE_PROVIDER_NAME: &str = PRODUCT_NAME;
 /// Set (to anything) to get upstream's defaults instead of this build's: OpenAI as
 /// the provider, analytics and feedback uploads on.
 ///
@@ -25,6 +27,17 @@ pub fn upstream_defaults() -> bool {
     std::env::var_os(UPSTREAM_DEFAULTS_ENV).is_some_and(|value| !value.is_empty())
 }
 
+/// The product's name inside a sentence ("Ask MONAD to ..."). Upstream's name when the
+/// inherited tests run, since their snapshots spell it out.
+pub fn product_name() -> &'static str {
+    if upstream_defaults() { "Codex" } else { PRODUCT_NAME }
+}
+
+/// The product's name as a title, as on the header of a new session.
+pub fn product_title() -> &'static str {
+    if upstream_defaults() { "OpenAI Codex" } else { PRODUCT_NAME }
+}
+
 /// The provider used when `config.toml` names none.
 pub fn default_provider_id() -> &'static str {
     if upstream_defaults() {
@@ -35,10 +48,10 @@ pub fn default_provider_id() -> &'static str {
 }
 
 /// Overrides the gateway address at run time, for staging and local testing.
-pub const HOUSE_BASE_URL_ENV: &str = "AIGATE_BASE_URL";
-/// The gateway address baked into the binary. Set `AIGATE_DEFAULT_BASE_URL` when
+pub const HOUSE_BASE_URL_ENV: &str = "MONAD_BASE_URL";
+/// The gateway address baked into the binary. Set `MONAD_DEFAULT_BASE_URL` when
 /// building a release; without it the binary talks to a gateway on this machine.
-pub const HOUSE_DEFAULT_BASE_URL: &str = match option_env!("AIGATE_DEFAULT_BASE_URL") {
+pub const HOUSE_DEFAULT_BASE_URL: &str = match option_env!("MONAD_DEFAULT_BASE_URL") {
     Some(url) => url,
     None => "http://localhost:8080/v1",
 };

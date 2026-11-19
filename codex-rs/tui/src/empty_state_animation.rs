@@ -3,7 +3,7 @@
 
 mod geometry;
 mod lighting;
-mod paths;
+mod mark;
 mod policy;
 mod renderer;
 mod sequence;
