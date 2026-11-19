@@ -887,6 +887,13 @@ fn resolve_windows_update_command_from_path(
 }
 
 fn run_update_command() -> anyhow::Result<()> {
+    if !codex_house::upstream_defaults() {
+        // Upstream's updater installs OpenAI's CLI over this one.
+        anyhow::bail!(
+            "{} cannot update itself yet. Install the newest release the same way you installed this one.",
+            codex_house::PRODUCT_NAME
+        );
+    }
     #[cfg(debug_assertions)]
     {
         anyhow::bail!(

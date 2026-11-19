@@ -1628,6 +1628,10 @@ pub(crate) async fn logout_configured_account(
         tracing::warn!("Failed to remove enterprise authorization; continuing account logout");
     }
 
+    // With our provider, logging out also ends the key on the server.
+    codex_house::revoke_stored_key(&config.model_provider, auth_manager.auth_cached().as_ref())
+        .await;
+
     match auth_manager.logout_with_revoke().await {
         Ok(_) => {}
         Err(err) => {

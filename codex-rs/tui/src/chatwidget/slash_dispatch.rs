@@ -5,6 +5,7 @@
 //! dispatch step and records the staged entry once the command has been handled, so
 //! slash-command recall follows the same submitted-input rule as ordinary text.
 
+use super::house_account::HouseAccountRequest;
 use super::*;
 use crate::app::WindowsSandboxHost;
 use crate::app_event::ManagedWorktreeMode;
@@ -573,8 +574,8 @@ impl ChatWidget {
                     self.open_usage_menu();
                 }
             }
-            SlashCommand::Balance => self.request_house_account(/*open_topup*/ false),
-            SlashCommand::Topup => self.request_house_account(/*open_topup*/ true),
+            SlashCommand::Balance => self.request_house_account(HouseAccountRequest::Balance),
+            SlashCommand::Topup => self.request_house_account(HouseAccountRequest::Topup),
             SlashCommand::Ide => {
                 self.handle_ide_command();
             }

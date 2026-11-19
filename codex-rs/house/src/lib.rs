@@ -11,7 +11,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use codex_http_client::HttpClient;
+use codex_login::CodexAuth;
+use codex_model_provider_info::ModelProviderInfo;
 pub use codex_model_provider_info::HOUSE_PROVIDER_NAME;
+pub use codex_model_provider_info::PRODUCT_NAME;
 pub use codex_model_provider_info::upstream_defaults;
 use codex_model_provider_info::house_url;
 use http::HeaderMap;
@@ -181,6 +184,31 @@ pub async fn open_in_browser(url: &str) -> bool {
     tokio::task::spawn_blocking(move || webbrowser::open(&url).is_ok())
         .await
         .unwrap_or(false)
+}
+
+/// Revokes `api_key` on the gateway, so a key removed from this machine stops working everywhere.
+pub async fn revoke_key(client: &HttpClient, api_key: &str) -> Result<(), HouseError> {
+    let _: serde_json::Value = read_json(
+        client.post(house_url("cli/logout")).bearer_auth(api_key),
+        "sign out on the server",
+    )
+    .await?;
+    Ok(())
+}
+
+/// On logout: revokes the stored key when `provider` is ours. Any other provider's
+/// key is left alone and never sent to our gateway. Failing to reach the gateway
+/// must not stop the local logout, so problems are only logged.
+pub async fn revoke_stored_key(provider: &ModelProviderInfo, auth: Option<&CodexAuth>) {
+    let Some(auth) = auth.filter(|auth| provider.is_house() && auth.is_api_key_auth()) else {
+        return;
+    };
+    let Ok(api_key) = auth.get_token() else {
+        return;
+    };
+    if let Err(err) = revoke_key(&default_client(), &api_key).await {
+        tracing::warn!("could not revoke the key on the server during logout: {err}");
+    }
 }
 
 /// `12.3456` → `$12.35`; small amounts keep four decimals so they don't read as zero.

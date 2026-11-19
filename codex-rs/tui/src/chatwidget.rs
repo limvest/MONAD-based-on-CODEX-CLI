@@ -307,7 +307,7 @@ mod clipboard;
 pub(crate) use clipboard::ClipboardPasteContext;
 mod copy_picker;
 mod hook_lifecycle;
-mod house_account;
+pub(crate) mod house_account;
 mod hooks;
 mod interaction;
 pub(crate) use interaction::KeyEventAction;

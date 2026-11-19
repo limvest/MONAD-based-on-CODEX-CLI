@@ -2136,6 +2136,7 @@ dependencies = [
  "codex-history-notes-extension",
  "codex-home",
  "codex-hooks",
+ "codex-house",
  "codex-http-client",
  "codex-image-generation-extension",
  "codex-login",
@@ -3972,6 +3973,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "webbrowser",
  "wiremock",
 ]
