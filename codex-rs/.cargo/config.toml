@@ -1,4 +1,9 @@
 [env]
+# The tests inherited from upstream assume upstream's defaults (OpenAI as the provider,
+# analytics and feedback on). This applies to anything cargo runs, including
+# `cargo run`; a binary started on its own uses this build's defaults.
+CODEX_UPSTREAM_DEFAULTS = "1"
+
 # Roughly one arena per four CPUs reduces idle RSS after Linux musl conversations unload.
 JEMALLOC_SYS_WITH_MALLOC_CONF = "narenas_ratio:0.25"
 

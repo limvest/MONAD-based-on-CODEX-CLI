@@ -5,14 +5,34 @@
 //! the service is a change here and nowhere else.
 
 use crate::ModelProviderInfo;
+use crate::OPENAI_PROVIDER_ID;
 use crate::WireApi;
 
 /// Provider id, as written in `config.toml` (`model_provider = "..."`) and in saved sessions.
 pub const HOUSE_PROVIDER_ID: &str = "aigate";
 /// Display name. Must differ from the names upstream gives special treatment ("OpenAI", ...).
 pub const HOUSE_PROVIDER_NAME: &str = "aigate";
+/// Set (to anything) to get upstream's defaults instead of this build's: OpenAI as
+/// the provider, analytics and feedback uploads on.
+///
+/// The test suite inherited from upstream is written against those defaults, so it
+/// runs with this set (`.cargo/config.toml`). That keeps the suite meaningful when
+/// upstream changes are merged in. An installed binary never has it set.
+pub const UPSTREAM_DEFAULTS_ENV: &str = "CODEX_UPSTREAM_DEFAULTS";
+
+/// Whether to behave like upstream where this build's defaults differ.
+pub fn upstream_defaults() -> bool {
+    std::env::var_os(UPSTREAM_DEFAULTS_ENV).is_some_and(|value| !value.is_empty())
+}
+
 /// The provider used when `config.toml` names none.
-pub const DEFAULT_PROVIDER_ID: &str = HOUSE_PROVIDER_ID;
+pub fn default_provider_id() -> &'static str {
+    if upstream_defaults() {
+        OPENAI_PROVIDER_ID
+    } else {
+        HOUSE_PROVIDER_ID
+    }
+}
 
 /// Overrides the gateway address at run time, for staging and local testing.
 pub const HOUSE_BASE_URL_ENV: &str = "AIGATE_BASE_URL";
@@ -71,9 +91,17 @@ mod tests {
     #[test]
     fn house_provider_is_built_in_and_the_default() {
         let providers = built_in_model_providers(/*openai_base_url*/ None);
+        // Tests run with upstream's defaults switched on; an installed binary does not.
+        let expected_default = if upstream_defaults() {
+            OPENAI_PROVIDER_ID
+        } else {
+            HOUSE_PROVIDER_ID
+        };
+        assert_eq!(default_provider_id(), expected_default);
+        assert!(providers.contains_key(default_provider_id()));
         let house = providers
-            .get(DEFAULT_PROVIDER_ID)
-            .expect("the default provider must be built in");
+            .get(HOUSE_PROVIDER_ID)
+            .expect("our provider must be built in");
         assert_eq!(house, &ModelProviderInfo::create_house_provider());
         assert!(house.is_house());
         // Upstream switches on these names; ours must never match them.

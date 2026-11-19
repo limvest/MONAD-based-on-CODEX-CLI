@@ -12,6 +12,7 @@ use std::time::Instant;
 
 use codex_http_client::HttpClient;
 pub use codex_model_provider_info::HOUSE_PROVIDER_NAME;
+pub use codex_model_provider_info::upstream_defaults;
 use codex_model_provider_info::house_url;
 use http::HeaderMap;
 use serde::Deserialize;
