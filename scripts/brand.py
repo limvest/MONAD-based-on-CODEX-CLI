@@ -44,7 +44,9 @@ HOME_DIR = ".monad"
 # Exact edits: (file, text that must occur exactly once, replacement).
 EDITS = [
     ("codex-rs/cli/Cargo.toml", '[[bin]]\nname = "codex"\n', f'[[bin]]\nname = "{COMMAND}"\n'),
-    ("codex-rs/cli/src/main.rs", 'bin_name = "codex",', f'bin_name = "{COMMAND}",'),
+    ("codex-rs/cli/Cargo.toml", 'default-run = "codex"\n', f'default-run = "{COMMAND}"\n'),
+    # `name` is what `--version` prints; without it clap uses the package name, codex-cli.
+    ("codex-rs/cli/src/main.rs", 'bin_name = "codex",', f'name = "{COMMAND}",\n    bin_name = "{COMMAND}",'),
     (
         "codex-rs/cli/src/main.rs",
         'override_usage = "codex [OPTIONS] [PROMPT]\\n       codex [OPTIONS] <COMMAND> [ARGS]"',
@@ -63,6 +65,15 @@ TEXT_DIRS = [
 # Single files outside those crates with messages the user reads.
 TEXT_FILES = [
     "codex-rs/protocol/src/error.rs",
+    "codex-rs/sandboxing/src/bwrap.rs",
+    "codex-rs/core/src/config/permissions.rs",
+    "codex-rs/core/src/session_rollout_init_error.rs",
+    "codex-rs/core/src/tasks/mod.rs",
+    "codex-rs/core/src/unified_exec/process_manager.rs",
+    "codex-rs/config/src/strict_config.rs",
+    # The name under which credentials are kept in the system keyring. Renamed so that
+    # this program and an installed Codex never read each other's sign-in.
+    "codex-rs/login/src/auth/storage.rs",
 ]
 # Files whose doc comments become `--help` text.
 HELP_FILES = [
@@ -80,15 +91,25 @@ PLAIN_FILES = [
 
 def rename_text(text: str) -> str:
     """Renames the product inside one piece of interface text."""
+    if not re.search(r"\s", text):
+        # One word. On its own the name is a label ("Codex"); as part of something
+        # longer it is a file name, an address or an identifier ("Codex.app",
+        # ".../Codex.dmg", "OpenAI.Codex") that other programs must still recognise.
+        return PRODUCT if text == "Codex" else text
+    # Prose: the name, a command the reader is told to type, the settings folder.
     text = text.replace("OpenAI Codex", PRODUCT).replace("Codex CLI", PRODUCT)
-    text = re.sub(r"\bCodex\b", PRODUCT, text)
-    if re.search(r"\s", text):
-        # Prose, not an identifier: a command the reader is told to type, or the
-        # settings folder. A bare "codex" with no other words around it is a value
-        # some code compares against, and stays.
-        text = text.replace("~/.codex", f"~/{HOME_DIR}")
-        text = re.sub(r"(?<![\w./@$-])codex(?=[ `'\")]|$)", COMMAND, text)
+    # ...but not where it is part of a file name or path inside the sentence ("Codex.app").
+    text = re.sub(r"\bCodex\b(?!\.\w|[/\\])", PRODUCT, text)
+    text = text.replace("~/.codex", f"~/{HOME_DIR}")
+    text = re.sub(r"(?<![\w./@$-])codex(?=[ `'\")]|$)", COMMAND, text)
     return text
+
+
+def rename_literal(token: str) -> str:
+    """Renames the product inside a string literal, quotes and all."""
+    start = token.index('"') + 1
+    end = token.rindex('"')
+    return token[:start] + rename_text(token[start:end]) + token[end:]
 
 
 def is_test_path(path: Path) -> bool:
@@ -114,13 +135,26 @@ def rewrite_rust(source: str, help_text: bool) -> tuple[str, int]:
     depth = 0
     pending_test_attr = False  # saw #[cfg(test)], waiting to see what it is on
 
+    def compared(end: int) -> bool:
+        """Whether the literal ending at `end` is matched against other text rather than
+        shown. Such text may come from a crate this script leaves alone, so it must not change."""
+        before = "".join(out)[-24:].rstrip()
+        after = source[end : end + 8].lstrip()
+        return (
+            before.endswith(("==", "!=", "contains(", "starts_with(", "ends_with(", "strip_prefix(",
+                             "strip_suffix(", "find(", "split(", "split_once(", "matches!(", "|"))
+            or after.startswith(("=>", "|", "==", "!="))
+        )
+
     def emit(original: str, kind: str) -> None:
         nonlocal changed
         in_tests = skip_until_depth is not None
         if in_tests or kind == "other" or (kind == "doc" and not help_text):
             out.append(original)
             return
-        new = rename_text(original)
+        new = rename_literal(original) if kind == "string" else rename_text(original)
+        if new != original and kind == "string" and compared(i + len(original)):
+            new = original
         if new != original:
             changed += 1
         out.append(new)

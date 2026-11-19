@@ -352,7 +352,8 @@ impl StatusHistoryCell {
             &approval,
             workspace_root_suffix.as_deref(),
         );
-        let show_chatgpt_usage_link = requires_openai_auth;
+        // The link leads to ChatGPT's usage page, which says nothing about our accounts.
+        let show_chatgpt_usage_link = requires_openai_auth && !config.model_provider.is_house();
         let mut account = compose_account_display(account_display);
         let workspace_matches_provider = if remote_connection.is_some() {
             // A connected server owns the provider definitions; only the built-in ID is certain.
@@ -494,6 +495,19 @@ impl StatusHistoryCell {
                 vec![formatter.line(
                     "Limits",
                     vec![Span::from("not available for this account").dim()],
+                )]
+            }
+            // Our accounts have a balance, not rate limits.
+            StatusRateLimitData::Missing
+                if crate::chatwidget::house_account::session_uses_house_provider() =>
+            {
+                let balance = crate::chatwidget::house_account::status_line_balance();
+                vec![formatter.line(
+                    "Balance",
+                    vec![match balance {
+                        Some(balance) => Span::from(balance),
+                        None => Span::from("not read yet").dim(),
+                    }],
                 )]
             }
             StatusRateLimitData::Missing => {
@@ -767,6 +781,11 @@ impl StatusHistoryCell {
                 (None, Some(plan)) => plan.clone(),
                 (None, None) => "ChatGPT".to_string(),
             },
+            StatusAccountDisplay::ApiKey
+                if crate::chatwidget::house_account::session_uses_house_provider() =>
+            {
+                "signed in (API key)".to_string()
+            }
             StatusAccountDisplay::ApiKey => {
                 "API key configured (run codex login to use ChatGPT)".to_string()
             }
