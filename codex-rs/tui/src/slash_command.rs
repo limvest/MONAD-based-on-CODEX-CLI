@@ -1,8 +1,20 @@
+use codex_model_provider_info::product_name;
+use std::sync::LazyLock;
 use strum::IntoEnumIterator;
 use strum_macros::AsRefStr;
 use strum_macros::EnumIter;
 use strum_macros::EnumString;
 use strum_macros::IntoStaticStr;
+
+// Descriptions that name the product, built once so they can be handed out as `&'static str`.
+static INIT_DESCRIPTION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "create an AGENTS.md file with instructions for {}",
+        product_name()
+    )
+});
+static PERMISSIONS_DESCRIPTION: LazyLock<String> =
+    LazyLock::new(|| format!("choose what {} is allowed to do", product_name()));
 
 /// Commands that can be invoked by starting a message with a leading slash.
 #[derive(
@@ -99,7 +111,7 @@ impl SlashCommand {
             SlashCommand::Config => "configure Codex preferences",
             SlashCommand::Feedback => "send logs to maintainers or save a ZIP",
             SlashCommand::New => "start a new chat during a conversation",
-            SlashCommand::Init => "create an AGENTS.md file with instructions for Codex",
+            SlashCommand::Init => INIT_DESCRIPTION.as_str(),
             SlashCommand::Compact => "summarize conversation to prevent hitting the context limit",
             SlashCommand::Recap => "summarize the current conversation now",
             SlashCommand::Review => "review my current changes and find issues",
@@ -151,7 +163,7 @@ impl SlashCommand {
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
-            SlashCommand::Permissions => "choose what Codex is allowed to do",
+            SlashCommand::Permissions => PERMISSIONS_DESCRIPTION.as_str(),
             SlashCommand::Keymap => "remap TUI shortcuts",
             SlashCommand::Vim => "toggle Vim mode for the composer",
             SlashCommand::ElevateSandbox => "set up elevated agent sandbox",

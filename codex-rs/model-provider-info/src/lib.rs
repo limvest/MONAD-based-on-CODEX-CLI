@@ -43,6 +43,7 @@ pub use capabilities::RemoteCompactionSupport;
 pub use gateway_oauth::GatewayOAuthConfig;
 pub use gateway_oauth::GatewayOAuthDelivery;
 pub use gateway_oauth::GatewayOAuthSettings;
+pub use house_provider::PRODUCT_NAME;
 pub use house_provider::UPSTREAM_DEFAULTS_ENV;
 pub use house_provider::default_provider_id;
 pub use house_provider::upstream_defaults;
@@ -51,6 +52,8 @@ pub use house_provider::HOUSE_PROVIDER_ID;
 pub use house_provider::HOUSE_PROVIDER_NAME;
 pub use house_provider::house_base_url;
 pub use house_provider::house_url;
+pub use house_provider::product_name;
+pub use house_provider::product_title;
 pub use oauth_session::OAuthCredentialsStore;
 pub use oauth_session::OAuthSessionConfig;
 

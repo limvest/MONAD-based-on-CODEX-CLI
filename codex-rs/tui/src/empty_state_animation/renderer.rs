@@ -1,4 +1,4 @@
-//! Deterministic surface projection and Braille rasterization of the Codex logo morph.
+//! Deterministic surface projection and Braille rasterization of the turning mark.
 //!
 //! Fields and depth use Float32 sampling; all other math uses Float64.
 
@@ -9,6 +9,7 @@ use super::geometry::FIELDS;
 use super::geometry::GRID;
 use super::geometry::STEP;
 use super::lighting::Lighting;
+use super::mark;
 
 pub(super) const MAX_COLUMNS: u16 = 60;
 pub(super) const MAX_ROWS: u16 = 24;
@@ -111,6 +112,8 @@ impl Renderer {
             let nz2 = ny * sx + nz1 * cx;
             self.depth[i] = z2 as f32;
             self.colors[i] = light.shade(
+                // The half is decided on the mark itself, before it is turned.
+                mark::is_red(x, y),
                 [nx1 * cz - ny2 * sz, nx1 * sz + ny2 * cz, nz2],
                 z2,
                 (x * 23.0 + y * 19.0 + GRAIN_PHASE).sin() * 0.01,

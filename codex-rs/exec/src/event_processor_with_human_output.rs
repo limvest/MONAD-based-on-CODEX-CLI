@@ -220,7 +220,10 @@ impl EventProcessor for EventProcessorWithHumanOutput {
         workspace_roots: &[PathUri],
     ) {
         const VERSION: &str = env!("CARGO_PKG_VERSION");
-        eprintln!("OpenAI Codex v{VERSION}\n--------");
+        eprintln!(
+            "{} v{VERSION}\n--------",
+            codex_model_provider_info::product_title()
+        );
         for (key, value) in
             config_summary_entries(config, session_configured_event, workspace_roots)
         {

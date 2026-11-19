@@ -237,8 +237,11 @@ fn loop_closes_and_light_themes_preserve_coverage() {
     );
     for cell in light_frame.iter().filter(|cell| cell.dots != 0) {
         let [_, r, g, b] = cell.rgb.to_be_bytes();
+        // The mark is coloured, so judge its brightness rather than each channel:
+        // red ink is rightly high in red.
+        let brightness = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
         assert!(
-            r < 200 && g < 200 && b < 200,
+            brightness < 200.0,
             "light-theme ink must contrast with the background"
         );
     }
