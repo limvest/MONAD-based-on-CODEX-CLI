@@ -87,6 +87,7 @@ members = [
     "file-search",
     "file-watcher",
     "linux-sandbox",
+    "house",
     "lmstudio",
     "login",
     "codex-mcp",
@@ -265,6 +266,7 @@ codex-hooks = { path = "hooks" }
 codex-history = { path = "history" }
 codex-keyring-store = { path = "keyring-store" }
 codex-linux-sandbox = { path = "linux-sandbox" }
+codex-house = { path = "house" }
 codex-lmstudio = { path = "lmstudio" }
 codex-login = { path = "login" }
 codex-mermaid = { path = "mermaid" }

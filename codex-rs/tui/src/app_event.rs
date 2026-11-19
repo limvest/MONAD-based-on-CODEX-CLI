@@ -1088,6 +1088,13 @@ pub(crate) enum AppEvent {
     /// Result of computing a `/diff` command.
     DiffResult(PathUri, String),
 
+    /// The account balance asked for by `/balance` or `/topup` has arrived.
+    HouseAccountLoaded {
+        result: Result<codex_house::Credits, String>,
+        /// Also show and open the top-up link.
+        open_topup: bool,
+    },
+
     /// Open the app link view in the bottom pane.
     OpenAppLink {
         app_id: String,
