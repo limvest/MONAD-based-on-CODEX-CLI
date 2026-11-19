@@ -995,3 +995,38 @@ fn runtime_auth_denials_stop_retries_without_losing_http_diagnostics() {
         }
     }
 }
+
+#[test]
+fn payment_required_is_final_and_says_where_to_top_up() {
+    for (body, expected) in [
+        (
+            serde_json::json!({"error": {
+                "message": "Insufficient balance.", "type": "insufficient_quota",
+                "code": "insufficient_credits",
+            }})
+            .to_string(),
+            "Insufficient balance. Here, /topup shows where to add balance.",
+        ),
+        (
+            // A key's own spending cap is not fixed by topping up.
+            serde_json::json!({"error": {
+                "message": "This API key has reached its spend limit.",
+                "code": "key_spend_cap_reached",
+            }})
+            .to_string(),
+            "This API key has reached its spend limit.",
+        ),
+        ("not json".to_string(), "Payment is required to continue."),
+    ] {
+        let err = map_api_error(ApiError::Transport(TransportError::Http {
+            status: http::StatusCode::PAYMENT_REQUIRED,
+            url: None,
+            headers: None,
+            body: Some(body),
+            retry_after: None,
+        }));
+        assert_eq!(err.to_string(), expected);
+        // Retrying would only show "Reconnecting..." five times before the same answer.
+        assert_eq!(err.retry_delay(/*retry_count*/ 1), None);
+    }
+}

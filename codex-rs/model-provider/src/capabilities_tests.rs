@@ -33,3 +33,20 @@ fn capability_overrides_preserve_unspecified_provider_defaults() {
         );
     }
 }
+
+#[test]
+fn house_provider_leaves_out_openai_hosted_tools() {
+    let house = create_model_provider(
+        ModelProviderInfo::create_house_provider(),
+        /*auth_manager*/ None,
+    )
+    .capabilities();
+    assert_eq!(
+        house,
+        ProviderCapabilities {
+            web_search: false,
+            image_generation: false,
+            ..ProviderCapabilities::default()
+        }
+    );
+}

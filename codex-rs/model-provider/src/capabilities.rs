@@ -42,6 +42,17 @@ impl ProviderCapabilities {
             },
             ..Self::default()
         };
+        // OpenAI hosts these two tools itself. The models behind our gateway come
+        // from other vendors, which would reject a request that lists them.
+        let defaults = if info.is_house() {
+            Self {
+                web_search: false,
+                image_generation: false,
+                ..defaults
+            }
+        } else {
+            defaults
+        };
         let overrides = info.capabilities.unwrap_or_default();
         Self {
             external_web_access: overrides

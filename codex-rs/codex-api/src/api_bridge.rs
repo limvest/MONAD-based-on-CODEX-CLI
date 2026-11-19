@@ -20,6 +20,23 @@ use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+/// What to tell the user after a 402: the provider's own words, plus where to add
+/// balance when the balance is what ran out.
+fn payment_required_message(provider_error: Option<&Value>) -> String {
+    let field = |name: &str| {
+        provider_error
+            .and_then(|error| error.get(name))
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+    };
+    let message = field("message").unwrap_or("Payment is required to continue.");
+    if field("code") == Some("insufficient_credits") {
+        format!("{message} Here, /topup shows where to add balance.")
+    } else {
+        message.to_string()
+    }
+}
+
 pub fn map_api_error(err: ApiError) -> CodexErr {
     let retry_after = match &err {
         ApiError::Retryable { retry_after, .. }
@@ -224,6 +241,10 @@ fn map_api_error_details(err: ApiError) -> CodexErr {
                     } else {
                         CodexErr::InvalidRequest(body_text)
                     }
+                } else if status == http::StatusCode::PAYMENT_REQUIRED {
+                    // The account's balance (or the key's spending cap) is used up.
+                    // Trying again cannot help, so say why instead of "Reconnecting...".
+                    CodexErr::InvalidRequest(payment_required_message(provider_error))
                 } else if status == http::StatusCode::INTERNAL_SERVER_ERROR {
                     CodexErr::InternalServerError
                 } else if status == http::StatusCode::TOO_MANY_REQUESTS {
