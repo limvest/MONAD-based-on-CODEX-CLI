@@ -20,8 +20,8 @@ use http::HeaderMap;
 use serde::Deserialize;
 use serde_json::Value;
 
-/// What to tell the user after a 402: the provider's own words, plus where to add
-/// balance when the balance is what ran out.
+/// What to tell the user after a 402. When the balance is what ran out, say how to
+/// add more from here; the provider's own message describes its other clients.
 fn payment_required_message(provider_error: Option<&Value>) -> String {
     let field = |name: &str| {
         provider_error
@@ -29,12 +29,12 @@ fn payment_required_message(provider_error: Option<&Value>) -> String {
             .and_then(Value::as_str)
             .filter(|text| !text.trim().is_empty())
     };
-    let message = field("message").unwrap_or("Payment is required to continue.");
     if field("code") == Some("insufficient_credits") {
-        format!("{message} Here, /topup shows where to add balance.")
-    } else {
-        message.to_string()
+        return "Your balance is used up. Use /topup to add balance.".to_string();
     }
+    field("message")
+        .unwrap_or("Payment is required to continue.")
+        .to_string()
 }
 
 pub fn map_api_error(err: ApiError) -> CodexErr {
