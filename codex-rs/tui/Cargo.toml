@@ -48,6 +48,7 @@ codex-features = { workspace = true }
 codex-feedback = { workspace = true }
 codex-file-search = { workspace = true }
 codex-git-utils = { workspace = true }
+codex-house = { workspace = true }
 codex-http-client = { workspace = true }
 codex-login = { workspace = true }
 codex-mermaid = { workspace = true }

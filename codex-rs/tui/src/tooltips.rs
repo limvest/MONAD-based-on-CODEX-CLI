@@ -13,8 +13,9 @@ use std::path::Path;
 #[path = "tooltips/keybinding_tests.rs"]
 mod keybinding_tests;
 
-const ANNOUNCEMENT_TIP_URL: &str =
-    "https://raw.githubusercontent.com/openai/codex/main/announcement_tip.toml";
+/// Where announcement tips are fetched from. Empty: this build has no feed of its
+/// own, and upstream's (in OpenAI's repository) is about OpenAI's product.
+const ANNOUNCEMENT_TIP_URL: &str = "";
 
 const IS_MACOS: bool = cfg!(target_os = "macos");
 const IS_WINDOWS: bool = cfg!(target_os = "windows");
@@ -179,7 +180,7 @@ pub(crate) mod announcement {
 
     /// Prewarm the cache of the announcement tip.
     pub(crate) fn prewarm(http_client_factory: HttpClientFactory) {
-        if ANNOUNCEMENT_TIP.get().is_some() {
+        if ANNOUNCEMENT_TIP.get().is_some() || ANNOUNCEMENT_TIP_URL.is_empty() {
             return;
         }
         tokio::spawn(async move {

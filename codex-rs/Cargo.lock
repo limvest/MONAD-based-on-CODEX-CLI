@@ -2605,6 +2605,7 @@ dependencies = [
  "codex-git-utils",
  "codex-history",
  "codex-home",
+ "codex-house",
  "codex-http-client",
  "codex-install-context",
  "codex-login",
@@ -3960,6 +3961,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codex-house"
+version = "0.0.0"
+dependencies = [
+ "codex-http-client",
+ "codex-login",
+ "codex-model-provider-info",
+ "http 1.4.0",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tokio",
+ "webbrowser",
+ "wiremock",
+]
+
+[[package]]
 name = "codex-http-client"
 version = "0.0.0"
 dependencies = [
@@ -5267,6 +5284,7 @@ dependencies = [
  "codex-file-search",
  "codex-git-utils",
  "codex-history",
+ "codex-house",
  "codex-http-client",
  "codex-install-context",
  "codex-login",

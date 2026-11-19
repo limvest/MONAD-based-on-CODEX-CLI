@@ -16,7 +16,7 @@ use codex_cli::read_api_key_from_stdin;
 use codex_cli::run_login_status;
 use codex_cli::run_login_with_access_token;
 use codex_cli::run_login_with_api_key;
-use codex_cli::run_login_with_browser;
+use codex_cli::run_default_login;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
 use codex_cloud_tasks::Cli as CloudTasksCli;
@@ -1758,7 +1758,7 @@ async fn dispatch_cli(
                         let access_token = read_access_token_from_stdin();
                         run_login_with_access_token(login_cli.config_overrides, access_token).await;
                     } else {
-                        run_login_with_browser(login_cli.config_overrides).await;
+                        run_default_login(login_cli.config_overrides).await;
                     }
                 }
             }
@@ -2591,6 +2591,13 @@ async fn run_interactive_tui(
         if !std::io::stdout().is_terminal() {
             return Ok(AppExitInfo::fatal("stdout is not a terminal"));
         }
+    }
+    if remote_endpoint.is_none()
+        && !interactive.shared.oss
+        && let Err(message) =
+            codex_cli::house_login::ensure_signed_in(&interactive.config_overrides).await
+    {
+        return Ok(AppExitInfo::fatal(message));
     }
     let start_tui = || {
         codex_tui::run_main(

@@ -237,6 +237,15 @@ where
     finish_login(result)
 }
 
+/// `login` with no flags: our own sign-in when our provider is selected, else the browser flow.
+pub async fn run_default_login(cli_config_overrides: CliConfigOverrides) -> ! {
+    let config = load_config_or_exit(cli_config_overrides.clone()).await;
+    if config.model_provider.is_house() {
+        crate::house_login::run_house_login(config).await
+    }
+    run_login_with_browser(cli_config_overrides).await
+}
+
 pub async fn run_login_with_browser(cli_config_overrides: CliConfigOverrides) -> ! {
     let chatgpt_login = |config: Config| async move {
         tracing::info!("starting browser login flow");

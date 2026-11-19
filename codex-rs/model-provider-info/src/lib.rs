@@ -36,12 +36,19 @@ use std::time::Duration;
 
 mod capabilities;
 mod gateway_oauth;
+mod house_provider;
 mod oauth_session;
 pub use capabilities::ModelProviderCapabilities;
 pub use capabilities::RemoteCompactionSupport;
 pub use gateway_oauth::GatewayOAuthConfig;
 pub use gateway_oauth::GatewayOAuthDelivery;
 pub use gateway_oauth::GatewayOAuthSettings;
+pub use house_provider::DEFAULT_PROVIDER_ID;
+pub use house_provider::HOUSE_BASE_URL_ENV;
+pub use house_provider::HOUSE_PROVIDER_ID;
+pub use house_provider::HOUSE_PROVIDER_NAME;
+pub use house_provider::house_base_url;
+pub use house_provider::house_url;
 pub use oauth_session::OAuthCredentialsStore;
 pub use oauth_session::OAuthSessionConfig;
 
@@ -769,6 +776,7 @@ pub fn built_in_model_providers(
     // Bundle OpenAI, supported cloud-hosted OpenAI backends, and local OSS providers.
     // Other compatible providers can be added through `model_providers` in config.toml.
     [
+        (HOUSE_PROVIDER_ID, P::create_house_provider()),
         (OPENAI_PROVIDER_ID, openai_provider),
         (AMAZON_BEDROCK_PROVIDER_ID, amazon_bedrock_provider),
         (GCP_PROVIDER_ID, gcp_provider),

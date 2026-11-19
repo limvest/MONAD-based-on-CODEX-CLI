@@ -62,6 +62,8 @@ pub enum SlashCommand {
     #[strum(to_string = "pwd", serialize = "cwd")]
     Pwd,
     Usage,
+    Balance,
+    Topup,
     DebugConfig,
     Title,
     Statusline,
@@ -126,6 +128,8 @@ impl SlashCommand {
             SlashCommand::Cd => "change the current working directory",
             SlashCommand::Pwd => "show the current working directory",
             SlashCommand::Usage => "view account usage or use a usage limit reset",
+            SlashCommand::Balance => "show your account balance",
+            SlashCommand::Topup => "add balance to your account",
             SlashCommand::DebugConfig => "show config layers and requirement sources for debugging",
             SlashCommand::Title => "configure which items appear in the terminal title",
             SlashCommand::Statusline => "configure which items appear in the status line",
@@ -296,6 +300,8 @@ impl SlashCommand {
             | SlashCommand::Warnings
             | SlashCommand::Pwd
             | SlashCommand::Usage
+            | SlashCommand::Balance
+            | SlashCommand::Topup
             | SlashCommand::DebugConfig
             | SlashCommand::Ps
             | SlashCommand::Stop

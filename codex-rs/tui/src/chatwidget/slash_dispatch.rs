@@ -573,6 +573,8 @@ impl ChatWidget {
                     self.open_usage_menu();
                 }
             }
+            SlashCommand::Balance => self.request_house_account(/*open_topup*/ false),
+            SlashCommand::Topup => self.request_house_account(/*open_topup*/ true),
             SlashCommand::Ide => {
                 self.handle_ide_command();
             }
@@ -1335,6 +1337,8 @@ impl ChatWidget {
             | SlashCommand::Rc
             | SlashCommand::Pwd
             | SlashCommand::Usage
+            | SlashCommand::Balance
+            | SlashCommand::Topup
             | SlashCommand::DebugConfig
             | SlashCommand::Ps
             | SlashCommand::Stop
