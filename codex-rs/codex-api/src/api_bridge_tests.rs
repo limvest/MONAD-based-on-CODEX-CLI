@@ -1005,7 +1005,7 @@ fn payment_required_is_final_and_says_where_to_top_up() {
                 "code": "insufficient_credits",
             }})
             .to_string(),
-            "Insufficient balance. Here, /topup shows where to add balance.",
+            "Your balance is used up. Use /topup to add balance.",
         ),
         (
             // A key's own spending cap is not fixed by topping up.
