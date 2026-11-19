@@ -1669,8 +1669,8 @@ impl App {
                 self.enqueue_thread_history_entry_response(thread_id, event)
                     .await?;
             }
-            AppEvent::HouseAccountLoaded { result, open_topup } => {
-                self.chat_widget.on_house_account_loaded(result, open_topup);
+            AppEvent::HouseAccountLoaded { result, request } => {
+                self.chat_widget.on_house_account_loaded(result, request);
             }
             AppEvent::DiffResult(cwd, text) => {
                 if &cwd != self.chat_widget.session_cwd() {

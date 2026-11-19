@@ -646,6 +646,15 @@ pub async fn run_logout(cli_config_overrides: CliConfigOverrides) -> ! {
         eprintln!("Warning: failed to remove enterprise authorization; continuing account logout");
     }
 
+    // With our provider, logging out also ends the key on the server.
+    let stored_auth = config
+        .auth_config()
+        .load_auth(/*enable_codex_api_key_env*/ false)
+        .await
+        .ok()
+        .flatten();
+    codex_house::revoke_stored_key(&config.model_provider, stored_auth.as_ref()).await;
+
     let logged_out = match logout_with_revoke(
         &config.codex_home,
         config.cli_auth_credentials_store_mode,

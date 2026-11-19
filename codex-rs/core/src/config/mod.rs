@@ -4519,7 +4519,11 @@ impl Config {
         let compact_prompt = compact_prompt.or(file_compact_prompt);
         let review_model = override_review_model.or(cfg.review_model);
 
-        let check_for_update_on_startup = cfg.check_for_update_on_startup.unwrap_or(true);
+        // Upstream's check looks for new releases of OpenAI's CLI. Following its advice
+        // would replace this program with that one, so it is off until we publish our own.
+        let check_for_update_on_startup = cfg
+            .check_for_update_on_startup
+            .unwrap_or_else(codex_model_provider_info::upstream_defaults);
         let model_catalog = load_model_catalog(cfg.model_catalog_json.clone())?;
 
         let log_dir = cfg

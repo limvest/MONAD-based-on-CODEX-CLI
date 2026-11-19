@@ -198,6 +198,15 @@ impl ChatWidget {
             }
         }
 
+        // With our provider, the balance is always shown, right after the first item
+        // (the model, unless the status line was rearranged).
+        if let Some(balance) = super::house_account::status_line_balance()
+            && self.config.model_provider.is_house()
+        {
+            let position = segments.len().min(1);
+            segments.insert(position, (StatusLineItem::EstimatedThreadCost, balance));
+        }
+
         let line = status_line_from_segments(
             segments,
             self.local_settings.tui.status_line_use_colors,

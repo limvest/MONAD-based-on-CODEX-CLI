@@ -84,6 +84,20 @@ pub(crate) fn builtins_for_input(flags: BuiltinCommandFlags) -> Vec<(&'static st
             flags.daybreak_command_description.is_some() || *cmd != SlashCommand::Daybreak
         })
         .filter(|(_, cmd)| !flags.side_conversation_active || cmd.available_in_side_conversation())
+        // These need an OpenAI account or OpenAI's servers; with our provider they could only fail.
+        .filter(|(_, cmd)| {
+            !crate::chatwidget::house_account::session_uses_house_provider()
+                || !matches!(
+                    cmd,
+                    SlashCommand::Memories
+                        | SlashCommand::Feedback
+                        | SlashCommand::Rc
+                        | SlashCommand::Apps
+                        | SlashCommand::Usage
+                        | SlashCommand::Voice
+                        | SlashCommand::Daybreak
+                )
+        })
         .collect()
 }
 

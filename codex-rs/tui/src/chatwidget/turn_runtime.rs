@@ -146,6 +146,10 @@ impl ChatWidget {
         if self.status_state.reasoning_resume_turn_id.is_some() {
             self.on_agent_reasoning_final();
         }
+        if !from_replay {
+            // The turn just spent some of the balance shown in the status line.
+            self.request_house_account(super::house_account::HouseAccountRequest::StatusLine);
+        }
         self.input_queue.submit_pending_steers_after_interrupt = false;
         let sanitized_last_agent_message = last_agent_message.as_deref().map(|message| {
             parse_assistant_markdown(message, self.config.cwd.as_path()).visible_markdown

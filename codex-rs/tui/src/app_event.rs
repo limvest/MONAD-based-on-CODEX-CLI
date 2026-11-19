@@ -1091,8 +1091,7 @@ pub(crate) enum AppEvent {
     /// The account balance asked for by `/balance` or `/topup` has arrived.
     HouseAccountLoaded {
         result: Result<codex_house::Credits, String>,
-        /// Also show and open the top-up link.
-        open_topup: bool,
+        request: crate::chatwidget::house_account::HouseAccountRequest,
     },
 
     /// Open the app link view in the bottom pane.
