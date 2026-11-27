@@ -1,0 +1,2819 @@
+From 1179b95eb2989c28bb2c33af6ffeb97648ad8a96 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 08:00:46 +0000
+Subject: [PATCH] Let the bot's users hand tasks to an agent that works in a
+ sandbox of its own
+
+/agent switches a user into agent mode: their messages become tasks for a model
+that runs commands, writes files and sends files back, inside a Docker container
+and volume kept for that user. The gateway runs the loop itself, so the sandbox
+never holds an API key. Each step is billed like a chat answer, time spent
+running commands at AGENT_PRICE_PER_MINUTE, from paid balance only.
+
+Sandboxes have no capabilities, no new privileges, a read-only system, an
+unprivileged user, caps on CPU, memory, processes and file size, and by default
+no network. With AGENT_NETWORK=internet, deploy/agent/firewall.sh keeps them off
+private networks, cloud metadata, the host and mail ports. Idle sandboxes stop;
+files stay until /reset. install.sh sets up Docker and the image when AGENT=on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01BfkKL2rmeWFQAhvLmn4Qa2
+---
+ .env.example             |  18 ++
+ Cargo.lock               |  17 ++
+ Cargo.toml               |   2 +-
+ LAUNCH.md                |   9 +
+ README.md                |  42 +++
+ deploy/agent/Dockerfile  |  38 +++
+ deploy/agent/firewall.sh |  29 ++
+ deploy/install.sh        |  45 ++-
+ src/agent.rs             | 593 +++++++++++++++++++++++++++++++++++++++
+ src/agent_prompt.md      |  26 ++
+ src/bot.rs               | 455 +++++++++++++++++++++++++++++-
+ src/config.rs            |  53 +++-
+ src/db.rs                |  22 +-
+ src/i18n.rs              |  36 +++
+ src/i18n/ar.rs           |  36 +++
+ src/i18n/de.rs           |  36 +++
+ src/i18n/es.rs           |  36 +++
+ src/i18n/fr.rs           |  36 +++
+ src/i18n/id.rs           |  36 +++
+ src/i18n/ja.rs           |  36 +++
+ src/i18n/pt.rs           |  36 +++
+ src/i18n/ru.rs           |  36 +++
+ src/i18n/zh.rs           |  36 +++
+ src/main.rs              |  36 ++-
+ src/sandbox.rs           | 438 +++++++++++++++++++++++++++++
+ src/tg.rs                |  43 +++
+ src/ui.rs                |  23 +-
+ src/wui.rs               |  10 +-
+ 28 files changed, 2241 insertions(+), 18 deletions(-)
+ create mode 100644 deploy/agent/Dockerfile
+ create mode 100755 deploy/agent/firewall.sh
+ create mode 100644 src/agent.rs
+ create mode 100644 src/agent_prompt.md
+ create mode 100644 src/sandbox.rs
+
+diff --git a/.env.example b/.env.example
+index 576e082..f56a1c1 100644
+--- a/.env.example
++++ b/.env.example
+@@ -29,6 +29,24 @@ API_DEFAULT_MAX_TOKENS=16384                # API 요청에 max_tokens가 없을
+ HISTORY_LIMIT=20                            # 채팅에서 기억할 최근 메시지 수
+ MAX_KEYS_PER_USER=5
+ # SYSTEM_PROMPT=
++# --- 에이전트 (봇 안에서 일하는 CLI) ---
++# 켜면 고객이 /agent 로 에이전트 모드에 들어갑니다. 모델이 고객마다 따로 주어진 리눅스 격리 공간(Docker
++# 컨테이너)에서 명령을 실행하고 파일을 만들어 결과를 보냅니다. 서버에 Docker가 필요하고, install.sh가
++# 설치와 이미지 빌드를 해 줍니다. 충전한 잔액으로만 쓸 수 있습니다(체험 크레딧 불가).
++AGENT=off
++AGENT_NETWORK=none                          # none: 격리 공간에 네트워크 없음(권장). internet: 인터넷 허용(아래 주의)
++AGENT_PRICE_PER_MINUTE=0.01                 # 명령 실행 시간 1분당 요금(USD). 모델 토큰 요금과 별도
++AGENT_MAX_RUNNING=10                        # 동시에 켜 둘 수 있는 격리 공간 수 (서버 CPU·메모리에 맞춰)
++AGENT_CPUS=1                                # 격리 공간 하나의 CPU 개수
++AGENT_MEMORY_MB=1024                        # 격리 공간 하나의 메모리
++AGENT_DISK_MB=2048                          # 고객 한 명의 작업 공간 최대 크기
++AGENT_COMMAND_TIMEOUT=120                   # 명령 하나의 최대 실행 시간(초)
++AGENT_TASK_TIMEOUT=900                      # 작업 하나의 최대 시간(초)
++AGENT_MAX_STEPS=30                          # 작업 하나에서 모델을 부르는 최대 횟수
++AGENT_IDLE_MINUTES=15                       # 이만큼 안 쓰면 격리 공간을 멈춤(파일은 남음)
++# AGENT_RUNTIME=runsc                       # gVisor를 설치했다면: 커널 수준까지 한 겹 더 격리 (권장)
++# AGENT_IMAGE=monad-agent:latest
++
+ # REFUSELESS_BASE_URL=https://api.refuseless.com/v1
+ # ABLITERATEDLLM_BASE_URL=https://api.abliteratedllm.dev/v1
+ # TELEGRAM_API_URL=https://api.telegram.org
+diff --git a/Cargo.lock b/Cargo.lock
+index 58bc047..704e35b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1127,6 +1127,16 @@ version = "0.3.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
+ 
++[[package]]
++name = "mime_guess"
++version = "2.0.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
++dependencies = [
++ "mime",
++ "unicase",
++]
++
+ [[package]]
+ name = "miniz_oxide"
+ version = "0.9.1"
+@@ -1386,6 +1396,7 @@ dependencies = [
+  "hyper-util",
+  "js-sys",
+  "log",
++ "mime_guess",
+  "percent-encoding",
+  "pin-project-lite",
+  "quinn",
+@@ -2221,6 +2232,12 @@ version = "1.20.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+ 
++[[package]]
++name = "unicase"
++version = "2.10.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
++
+ [[package]]
+ name = "unicode-bidi"
+ version = "0.3.18"
+diff --git a/Cargo.toml b/Cargo.toml
+index b5ced7e..df6f739 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -12,7 +12,7 @@ dotenvy = "0.15.7"
+ futures = "0.3.34"
+ hex = "0.4.3"
+ rand = "0.10.4"
+-reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2"] }
++reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "http2", "multipart"] }
+ serde = { version = "1.0.229", features = ["derive"] }
+ serde_json = "1.0.154"
+ sha2 = "0.11.1"
+diff --git a/LAUNCH.md b/LAUNCH.md
+index d650c77..5e73ce5 100644
+--- a/LAUNCH.md
++++ b/LAUNCH.md
+@@ -149,6 +149,15 @@ sudo systemctl stop aigate && mkdir -p backup && cp aigate.db* backup/ && sudo s
+ 
+ **업체 잔액**: 업체 잔액이 떨어지면 그 업체로 가는 요청이 실패합니다. `/stats`에서 잔액을 확인하고 미리 충전하세요.
+ 
++**에이전트**(`AGENT=on`): 격리 공간 하나가 최대 `AGENT_CPUS`개 CPU와 `AGENT_MEMORY_MB` 메모리를 씁니다.
++서버 사양에 맞춰 `AGENT_MAX_RUNNING`을 정하세요(예: 4코어·8GB 서버면 4~6개). 상태 확인과 정리는 이렇게 합니다.
++
++```bash
++docker ps --filter label=monad.agent          # 지금 켜진 격리 공간
++docker system df -v | grep monad-ws           # 고객별 작업 공간 크기
++docker rm -f monad-agent-<텔레그램ID>          # 특정 고객의 격리 공간 강제 종료 (파일은 남음)
++```
++
+ ## 8. 내 컴퓨터에서 설정만 올리기
+ 
+ 서버에서 직접 고치지 않고, 내 컴퓨터의 `.env`를 서버로 보낼 수도 있습니다. SSH로만 전송하고, 올리기 전에 필수 값을 확인하며,
+diff --git a/README.md b/README.md
+index e04a7bb..f9ff39c 100644
+--- a/README.md
++++ b/README.md
+@@ -275,6 +275,46 @@ Codex CLI를 포크해 이 게이트웨이를 기본 제공사로 넣은 CLI를
+ 
+ `src/cli_prompt.md`는 Codex CLI의 `prompt.md`(Apache-2.0, Copyright 2025 OpenAI)를 고친 것입니다.
+ 
++## 에이전트 (봇 안의 CLI)
++
++`AGENT=on`이면 텔레그램 안에서 CLI처럼 일하는 에이전트를 쓸 수 있습니다(`src/agent.rs`, `src/sandbox.rs`).
++고객이 `/agent`(또는 메뉴의 🖥 에이전트)를 누르면 에이전트 모드가 켜지고, 그때부터 보내는 메시지는 작업 지시가 됩니다.
++
++- **격리 공간**: 고객마다 Docker 컨테이너 하나와 작업 공간(볼륨) 하나가 따로 생깁니다.
++  모델은 그 안에서 명령을 실행하고(`shell`), 파일을 쓰고(`write_file`), 결과 파일을 채팅으로 보냅니다(`send_file`).
++  게이트웨이가 모델 호출과 도구 실행을 직접 반복하므로, 격리 공간 안에는 API 키가 없습니다.
++- **진행 상황**: 작업 중에는 메시지 하나에 실행한 명령과 결과(✅ 성공, ⚠️ 실패, ⏱ 시간 초과)가 실시간으로 쌓이고,
++  ⏹ 중지 버튼이 붙습니다. 끝나면 단계 수와 비용이 남고, 모델의 최종 답이 따로 옵니다.
++- **파일**: 채팅에 보낸 파일(20MB까지)과 사진은 작업 공간에 저장됩니다. 설명을 붙이면 그것이 곧 작업 지시입니다.
++  `/files`로 목록을 보고, `/get <경로>`로 받고, `/reset`으로 모두 지웁니다. 파일은 초기화할 때까지 남습니다.
++- **대화**: 에이전트와의 대화(도구 호출 포함)는 서버 메모리에만 두고, 오래된 작업부터 잘라 `AGENT_CONTEXT_KB` 안에 맞춥니다.
++  `/new`는 대화만 새로 시작하고 파일은 남깁니다. `/chat`은 일반 채팅으로 돌아갑니다.
++- **요금**: 단계마다 일반 채팅처럼 토큰 요금을 미리 잡아 두고 실제 사용량으로 정산합니다(`source = 'agent'`).
++  명령을 실행한 시간은 `AGENT_PRICE_PER_MINUTE`로 초 단위 과금되며, 사용량 화면에 `sandbox` 모델로 나옵니다.
++  충전한 잔액으로만 쓸 수 있고 체험 크레딧은 쓰지 않습니다. 잔액이 떨어지면 그 자리에서 멈춥니다.
++- **한도**: 작업 하나에 `AGENT_MAX_STEPS`단계, `AGENT_TASK_TIMEOUT`초, 명령 하나에 `AGENT_COMMAND_TIMEOUT`초.
++  동시에 켜 둘 수 있는 격리 공간은 `AGENT_MAX_RUNNING`개이고, `AGENT_IDLE_MINUTES` 동안 안 쓰면 멈춥니다(파일은 남음).
++
++### 격리 방식
++
++남의 코드를, 거부가 제거된 모델로, 우리 서버에서 돌리는 기능이라 여러 겹으로 막습니다.
++
++| 막는 것 | 방법 |
++|---|---|
++| 서버 장악 | 권한 전부 제거(`--cap-drop ALL`), 권한 상승 금지(`no-new-privileges`), 일반 사용자(uid 1000), 읽기 전용 시스템. Docker 소켓은 넣지 않음 |
++| 자원 독점·채굴 | CPU·메모리·프로세스 수·파일 크기 제한, 명령·작업 시간 제한, 실행 시간 과금, 동시 실행 수 제한 |
++| 외부 공격·스팸·불법 호스팅 | 기본값 `AGENT_NETWORK=none`: 네트워크 장치 자체가 없음 |
++| 서버 내부망·클라우드 키 탈취 (`internet`일 때) | `deploy/agent/firewall.sh`: 사설망, 메타데이터 주소(169.254.169.254), 서버 자신, 메일 포트 차단 |
++| 커널 취약점 | 선택: gVisor 설치 후 `AGENT_RUNTIME=runsc` |
++| 남용 계정 | 체험 크레딧으로는 쓸 수 없음. 관리자 `/ban` |
++
++`AGENT_NETWORK=internet`으로 바꾸면 에이전트가 패키지 설치, 저장소 복제, 웹 조회를 할 수 있지만,
++서버의 IP로 바깥에 접속하게 됩니다. 남용 신고가 서버 업체로 들어올 수 있으니 켜기 전에 이용 약관을 정하세요.
++
++격리 공간 이미지는 `deploy/agent/Dockerfile`입니다(Python, Node.js, git, gcc, ImageMagick, ffmpeg, pandoc 등).
++`install.sh`가 `AGENT=on`을 보면 Docker 설치, 이미지 빌드, 서비스 사용자의 docker 그룹 추가,
++(인터넷 허용 시) 방화벽 서비스 등록까지 합니다. 모델 지시문은 `src/agent_prompt.md`입니다.
++
+ ## 운영 시 주의
+ 
+ - 한 업체의 크레딧이 떨어지면 그 업체만 빠지고 다른 업체로 넘어갑니다. 로그에
+@@ -298,6 +338,8 @@ Codex CLI를 포크해 이 게이트웨이를 기본 제공사로 넣은 CLI를
+ | `src/api.rs` | API 게이트웨이 (세 가지 형식), 스트리밍 중계 |
+ | `src/setup.rs` | 도구별 연결 안내문 |
+ | `src/cli.rs` | 전용 CLI용 모델 목록과 텔레그램 로그인 |
++| `src/agent.rs`, `src/agent_prompt.md` | 에이전트: 모델 호출과 도구 실행 반복, 과금 |
++| `src/sandbox.rs`, `deploy/agent/` | 에이전트의 격리 공간 (Docker), 이미지, 방화벽 |
+ | `src/flat.rs` | CLI의 도구를 업체가 받는 일반 함수 형식으로 바꾸고 되돌리기 |
+ | `src/upstream.rs` | 업체 호출, 업체 간 자동 전환, 모델·가격 동기화 |
+ | `src/billing.rs` | 가격 계산, 잔액 예약 크기 결정 |
+diff --git a/deploy/agent/Dockerfile b/deploy/agent/Dockerfile
+new file mode 100644
+index 0000000..f1602a4
+--- /dev/null
++++ b/deploy/agent/Dockerfile
+@@ -0,0 +1,38 @@
++# The machine the bot's agent works in: one container per user, made from this image.
++#
++#   docker build -t monad-agent:latest deploy/agent
++#
++# The gateway starts each sandbox read-only, as the user below, without capabilities
++# and (unless AGENT_NETWORK=internet) without any network. Only /workspace, a volume
++# per user, and /tmp are writable, so the home folder lives inside the workspace:
++# what the agent installs with pip or npm stays with the user's files.
++# BASE can point at a registry mirror when Docker Hub is rate-limiting you.
++ARG BASE=debian:bookworm-slim
++FROM ${BASE}
++
++RUN apt-get update \
++ && apt-get install -y --no-install-recommends \
++      bash ca-certificates coreutils procps psmisc findutils file less tree bc \
++      git curl wget jq ripgrep zip unzip xz-utils bzip2 sqlite3 \
++      python3 python3-pip python3-venv python3-dev \
++      nodejs npm build-essential \
++      imagemagick ffmpeg pandoc \
++      fonts-dejavu-core fonts-noto-cjk locales \
++ && rm -rf /var/lib/apt/lists/*
++
++RUN useradd --uid 1000 --create-home --shell /bin/bash agent \
++ && mkdir /workspace && chown agent:agent /workspace
++
++ENV HOME=/workspace/.home \
++    PATH=/workspace/.home/.local/bin:/workspace/.home/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
++    NPM_CONFIG_PREFIX=/workspace/.home/.npm-global \
++    NPM_CONFIG_UPDATE_NOTIFIER=false \
++    PIP_BREAK_SYSTEM_PACKAGES=1 \
++    PIP_DISABLE_PIP_VERSION_CHECK=1 \
++    PYTHONUNBUFFERED=1 \
++    LANG=C.UTF-8 \
++    TERM=dumb
++
++USER agent
++WORKDIR /workspace
++CMD ["sleep", "infinity"]
+diff --git a/deploy/agent/firewall.sh b/deploy/agent/firewall.sh
+new file mode 100755
+index 0000000..51ed875
+--- /dev/null
++++ b/deploy/agent/firewall.sh
+@@ -0,0 +1,29 @@
++#!/usr/bin/env bash
++# Network rules for agent sandboxes that may use the internet (AGENT_NETWORK=internet).
++#
++# Sandboxes may reach the public internet and nothing else: not this server, not the
++# private network it sits in, not the cloud provider's metadata service (which hands
++# out the server's own credentials), and no outgoing mail (spam). Without AGENT_NETWORK
++# =internet the sandboxes have no network at all and these rules are not needed.
++#
++# install.sh runs this at every boot through the aigate-agent-firewall service, since
++# Docker recreates its chains when it starts. Safe to run again.
++set -euo pipefail
++
++BRIDGE=${AGENT_BRIDGE:-docker0}
++rule() { local chain=$1; shift; iptables -C "$chain" "$@" 2>/dev/null || iptables -I "$chain" "$@"; }
++
++# Name lookups stay possible even when the resolver is on a private address.
++# (Rules are inserted at the top, so the last one inserted is checked first.)
++for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16; do
++    rule DOCKER-USER -i "$BRIDGE" -d "$net" -j DROP
++done
++rule DOCKER-USER -i "$BRIDGE" -p tcp -m multiport --dports 25,465,587 -j DROP
++rule DOCKER-USER -i "$BRIDGE" -p udp --dport 53 -j RETURN
++rule DOCKER-USER -i "$BRIDGE" -p tcp --dport 53 -j RETURN
++
++# This server itself (its API, SSH, anything listening) is off limits.
++rule INPUT -i "$BRIDGE" -m conntrack --ctstate NEW -j DROP
++rule INPUT -i "$BRIDGE" -p udp --dport 53 -j ACCEPT
++
++echo "agent firewall rules in place on $BRIDGE"
+diff --git a/deploy/install.sh b/deploy/install.sh
+index e12a2ef..9f3ea0f 100755
+--- a/deploy/install.sh
++++ b/deploy/install.sh
+@@ -60,7 +60,48 @@ BIN=${CARGO_TARGET_DIR:-$REPO/target}/release/aigate
+ echo "Checking Telegram and the provider..."
+ as_owner "$BIN" check
+ 
+-# 5. Run as a service: starts at boot, restarts if it stops.
++# 5. The agent (AGENT=on): Docker, the sandbox image, and network rules for sandboxes
++#    that may use the internet.
++setting() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- | sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//' || true; }
++if [[ "$(setting AGENT | tr A-Z a-z)" =~ ^(on|true|1|yes)$ ]]; then
++    if ! command -v docker >/dev/null; then
++        if command -v apt-get >/dev/null; then
++            echo "Installing Docker for the agent..."
++            apt-get update && apt-get install -y docker.io
++            systemctl enable --now docker
++        else
++            echo "AGENT=on needs Docker. Install it and run this script again." >&2
++            exit 1
++        fi
++    fi
++    # The service runs as $OWNER and starts the sandboxes, so it must be allowed to use Docker.
++    usermod -aG docker "$OWNER"
++    IMAGE=$(setting AGENT_IMAGE); IMAGE=${IMAGE:-monad-agent:latest}
++    echo "Building the agent's sandbox image ($IMAGE)..."
++    docker build -t "$IMAGE" deploy/agent
++    if [ "$(setting AGENT_NETWORK | tr A-Z a-z)" = "internet" ] && [ -d /run/systemd/system ]; then
++        cat > /etc/systemd/system/aigate-agent-firewall.service <<UNIT
++[Unit]
++Description=Network rules for aigate's agent sandboxes
++After=docker.service
++Requires=docker.service
++PartOf=docker.service
++
++[Service]
++Type=oneshot
++ExecStart=$REPO/deploy/agent/firewall.sh
++RemainAfterExit=true
++
++[Install]
++WantedBy=multi-user.target docker.service
++UNIT
++        systemctl daemon-reload
++        systemctl enable aigate-agent-firewall >/dev/null
++        systemctl restart aigate-agent-firewall
++    fi
++fi
++
++# 6. Run as a service: starts at boot, restarts if it stops.
+ if [ ! -d /run/systemd/system ]; then
+     echo "This machine does not use systemd, so no service was installed."
+     echo "Run it yourself with:  cd $REPO && ./target/release/aigate"
+@@ -69,7 +110,7 @@ fi
+ cat > /etc/systemd/system/aigate.service <<UNIT
+ [Unit]
+ Description=aigate (Telegram bot and API gateway)
+-After=network-online.target
++After=network-online.target docker.service
+ Wants=network-online.target
+ 
+ [Service]
+diff --git a/src/agent.rs b/src/agent.rs
+new file mode 100644
+index 0000000..7d43817
+--- /dev/null
++++ b/src/agent.rs
+@@ -0,0 +1,593 @@
++//! The agent: the command-line client's way of working, inside the chat. The model
++//! gets a private Linux sandbox (see `sandbox`) and tools to run commands in it,
++//! write files and send files back, and works on the user's task step by step until
++//! it has an answer.
++//!
++//! The gateway runs the loop itself: it calls the model, runs the tool calls in the
++//! sandbox and feeds the results back. So the sandbox never holds an API key, and
++//! every step is billed like a chat answer. Time spent running commands is billed
++//! too, at `AGENT_PRICE_PER_MINUTE`.
++
++use crate::{
++    billing::{self, Usage, estimate_tokens, text_bytes},
++    db::{Charge, Db, Listing},
++    i18n::fill,
++    sandbox::{FileError, Full, SandboxConfig, Sandboxes, WORKDIR},
++    upstream::{Upstreams, parse_usage, truncate},
++};
++use anyhow::{Result, bail};
++use serde_json::{Value, json};
++use std::time::{Duration, Instant};
++use tokio::sync::{Notify, mpsc};
++
++const PROMPT: &str = include_str!("agent_prompt.md");
++
++/// What the model sees of one command's output: the start and the end.
++const TOOL_OUTPUT_CHARS: usize = 12_000;
++
++#[derive(Clone, Debug)]
++pub struct AgentConfig {
++    pub sandbox: SandboxConfig,
++    /// Model calls in one task.
++    pub max_steps: usize,
++    /// The longest one task may take, all steps together.
++    pub task_timeout: Duration,
++    /// Output-token cap for one step.
++    pub step_max_tokens: i64,
++    /// What a minute of running commands costs the user, in micro-USD.
++    pub price_per_min_micro: i64,
++    /// The conversation kept for the model, in bytes; the oldest tasks go first.
++    pub context_bytes: usize,
++    /// The largest file sent back to the chat (Telegram allows bots 50 MB).
++    pub max_send_bytes: u64,
++}
++
++/// Progress, for the chat to show while the task runs.
++#[derive(Debug)]
++pub enum Event {
++    Step(usize),
++    /// What the model said alongside its tool calls.
++    Note(String),
++    Command(String),
++    CommandDone {
++        code: Option<i32>,
++        secs: f64,
++        timed_out: bool,
++    },
++    Wrote {
++        path: String,
++        bytes: usize,
++    },
++    File {
++        name: String,
++        data: Vec<u8>,
++        caption: Option<String>,
++    },
++}
++
++#[derive(Debug, PartialEq)]
++pub enum End {
++    Done,
++    Stopped,
++    LowBalance,
++    StepLimit,
++    TimeLimit,
++    /// The workspace holds more than allowed; nothing ran.
++    DiskFull(u64),
++    /// Every sandbox slot is taken; nothing ran.
++    Busy,
++    ModelFailed,
++    SandboxFailed,
++}
++
++pub struct Outcome {
++    /// The model's last words to the user.
++    pub text: String,
++    pub end: End,
++    pub cost_micro: i64,
++    pub steps: usize,
++    pub commands: usize,
++}
++
++/// Everything one task needs.
++pub struct Task<'a> {
++    pub db: &'a Db,
++    pub upstreams: &'a Upstreams,
++    pub sandboxes: &'a Sandboxes,
++    pub cfg: &'a AgentConfig,
++    pub markup_permille: i64,
++    pub brand: &'a str,
++    pub tg_id: i64,
++    pub bot_id: i64,
++    pub listing: &'a Listing,
++    pub effort: Option<&'a str>,
++    /// The operator's and the user's own instructions.
++    pub instructions: Vec<&'a str>,
++    pub events: mpsc::Sender<Event>,
++    pub stop: &'a Notify,
++}
++
++fn tools(cfg: &AgentConfig) -> Value {
++    let secs = cfg.sandbox.cmd_timeout.as_secs();
++    let mb = cfg.max_send_bytes / (1024 * 1024);
++    json!([
++        { "type": "function", "function": {
++            "name": "shell",
++            "description": format!("Run a bash command in the sandbox, in {WORKDIR}. Returns the exit code and the combined output (long output is cut in the middle). Commands are killed after {secs} seconds."),
++            "parameters": { "type": "object", "properties": {
++                "command": { "type": "string", "description": "The bash command or script to run." },
++                "timeout": { "type": "integer", "description": format!("Seconds before the command is killed. At most {secs}.") }
++            }, "required": ["command"] }
++        }},
++        { "type": "function", "function": {
++            "name": "write_file",
++            "description": "Create or overwrite a text file with exactly the given content. Missing folders are created.",
++            "parameters": { "type": "object", "properties": {
++                "path": { "type": "string", "description": format!("Relative to {WORKDIR}, or absolute.") },
++                "content": { "type": "string" }
++            }, "required": ["path", "content"] }
++        }},
++        { "type": "function", "function": {
++            "name": "send_file",
++            "description": format!("Send a file from the sandbox to the user's chat (up to {mb} MB): documents, images, archives, anything they should get. Zip a folder before sending it."),
++            "parameters": { "type": "object", "properties": {
++                "path": { "type": "string", "description": format!("Relative to {WORKDIR}, or absolute.") },
++                "caption": { "type": "string", "description": "A short caption, optional." }
++            }, "required": ["path"] }
++        }},
++    ])
++}
++
++/// The model's instructions, with the facts of this sandbox filled in.
++pub fn system_prompt(cfg: &AgentConfig, brand: &str) -> String {
++    let network = if cfg.sandbox.internet {
++        "The sandbox can reach the internet: you can install packages, clone repositories and fetch pages with curl."
++    } else {
++        "The sandbox has no network access at all: you cannot install packages, clone repositories or fetch anything from the internet. Work with what is installed and with the user's files. If a task needs the internet, say so."
++    };
++    fill(
++        PROMPT,
++        &[
++            ("brand", brand),
++            ("workdir", WORKDIR),
++            ("network", network),
++            ("timeout", &cfg.sandbox.cmd_timeout.as_secs().to_string()),
++            ("disk", &cfg.sandbox.disk_mb.to_string()),
++            ("send_mb", &(cfg.max_send_bytes / (1024 * 1024)).to_string()),
++        ],
++    )
++}
++
++/// Keeps the start and the end of `text`, cutting the middle, within `max` characters.
++pub fn clip(text: &str, max: usize) -> String {
++    let n = text.chars().count();
++    if n <= max {
++        return text.to_string();
++    }
++    let half = max / 2;
++    let head: String = text.chars().take(half).collect();
++    let tail: String = text.chars().skip(n - half).collect();
++    format!("{head}\n\n[… {} characters cut …]\n\n{tail}", n - 2 * half)
++}
++
++/// Drops the oldest tasks until the conversation fits in `max_bytes`. A task is cut
++/// whole (from one user message to the next), so no tool result loses its call.
++/// The current task is always kept.
++pub fn trim_transcript(transcript: &mut Vec<Value>, max_bytes: usize) {
++    while text_bytes(&Value::Array(transcript.clone())) > max_bytes {
++        let next_task = transcript.iter().enumerate().skip(1).find(|(_, m)| m["role"] == "user").map(|(i, _)| i);
++        match next_task {
++            Some(i) => {
++                transcript.drain(..i);
++            }
++            None => break,
++        }
++    }
++}
++
++/// Bills `micro` (at most `held`) for time spent in the sandbox.
++async fn charge_time(task: &Task<'_>, hold: Option<crate::db::Hold>, micro: i64, elapsed: Duration) -> Result<()> {
++    let Some(hold) = hold else { return Ok(()) };
++    hold.settle(Charge {
++        source: "agent",
++        api_key_id: None,
++        model: "sandbox",
++        provider: "sandbox",
++        duration_ms: elapsed.as_millis() as i64,
++        usage: Usage { prompt: 0, cached: 0, completion: 0 },
++        cost_micro: micro,
++        upstream_micro: 0,
++        use_bonus: false,
++        bot_id: Some(task.bot_id),
++    })
++    .await?;
++    Ok(())
++}
++
++/// What `secs` of sandbox time costs, rounded up to the micro-dollar.
++pub fn time_cost(price_per_min_micro: i64, secs: f64) -> i64 {
++    if price_per_min_micro <= 0 {
++        return 0;
++    }
++    (price_per_min_micro as f64 * secs / 60.0).ceil() as i64
++}
++
++enum ToolResult {
++    Text(String),
++    Stopped,
++    OutOfMoney,
++}
++
++async fn run_tool(task: &Task<'_>, name: &str, args: &Value, commands: &mut usize) -> Result<ToolResult> {
++    let str_arg = |k: &str| args[k].as_str().map(str::to_string);
++    task.sandboxes.ensure(task.tg_id).await?;
++    Ok(ToolResult::Text(match name {
++        "shell" => {
++            let Some(command) = str_arg("command").filter(|c| !c.trim().is_empty()) else {
++                return Ok(ToolResult::Text("Error: `command` is required.".into()));
++            };
++            let max = task.cfg.sandbox.cmd_timeout;
++            let timeout =
++                args["timeout"].as_u64().map(Duration::from_secs).unwrap_or(max).clamp(Duration::from_secs(1), max);
++            // Hold the longest the command could cost, then bill what it took.
++            let hold_micro = time_cost(task.cfg.price_per_min_micro, timeout.as_secs_f64() + 5.0);
++            let hold = if hold_micro > 0 {
++                match task.db.reserve(task.tg_id, hold_micro, false).await? {
++                    Some(h) => Some(h),
++                    None => return Ok(ToolResult::OutOfMoney),
++                }
++            } else {
++                None
++            };
++            let _ = task.events.send(Event::Command(command.clone())).await;
++            *commands += 1;
++            let exec = task.sandboxes.exec(task.tg_id, &command, timeout, task.stop).await?;
++            let secs = exec.elapsed.as_secs_f64();
++            charge_time(task, hold, time_cost(task.cfg.price_per_min_micro, secs).min(hold_micro), exec.elapsed)
++                .await?;
++            let _ = task.events.send(Event::CommandDone { code: exec.code, secs, timed_out: exec.timed_out }).await;
++            if exec.code.is_none() && !exec.timed_out {
++                return Ok(ToolResult::Stopped);
++            }
++            let output = clip(exec.output.trim_end(), TOOL_OUTPUT_CHARS);
++            match exec.code {
++                _ if exec.timed_out => format!("Timed out after {}s and was killed.\n{output}", timeout.as_secs()),
++                Some(code) => format!("exit code: {code}\n{output}"),
++                None => output,
++            }
++        }
++        "write_file" => {
++            let (Some(path), Some(content)) = (str_arg("path"), str_arg("content")) else {
++                return Ok(ToolResult::Text("Error: `path` and `content` are required.".into()));
++            };
++            if content.len() as u64 > task.cfg.sandbox.disk_mb * 1024 * 1024 {
++                return Ok(ToolResult::Text("Error: that is larger than the whole workspace may be.".into()));
++            }
++            match task.sandboxes.write_file(task.tg_id, &path, content.as_bytes()).await {
++                Ok(()) => {
++                    let _ = task.events.send(Event::Wrote { path: path.clone(), bytes: content.len() }).await;
++                    format!("Wrote {} bytes to {path}.", content.len())
++                }
++                Err(e) => format!("Error: could not write {path}: {e:#}"),
++            }
++        }
++        "send_file" => {
++            let Some(path) = str_arg("path") else {
++                return Ok(ToolResult::Text("Error: `path` is required.".into()));
++            };
++            match task.sandboxes.read_file(task.tg_id, &path, task.cfg.max_send_bytes).await {
++                Ok(data) => {
++                    let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("file").to_string();
++                    let bytes = data.len();
++                    let caption = str_arg("caption").filter(|c| !c.trim().is_empty());
++                    let _ = task.events.send(Event::File { name, data, caption }).await;
++                    format!("Sent {path} ({bytes} bytes) to the user.")
++                }
++                Err(e) => match e.downcast_ref::<FileError>() {
++                    Some(FileError::Missing) => {
++                        format!("Error: {path} does not exist or is not a file.")
++                    }
++                    Some(FileError::TooBig(n)) => format!(
++                        "Error: {path} is {n} bytes; the most that can be sent is {} bytes. Compress or split it.",
++                        task.cfg.max_send_bytes
++                    ),
++                    None => format!("Error: could not read {path}: {e:#}"),
++                },
++            }
++        }
++        other => {
++            format!("Error: there is no tool named {other:?}. Use shell, write_file or send_file.")
++        }
++    }))
++}
++
++/// One model call with the tools, waiting and retrying when every provider is busy.
++async fn call_model(upstreams: &Upstreams, listing: &Listing, body: &Value) -> Result<(usize, Value)> {
++    let mut retries = 0;
++    loop {
++        match upstreams.send(&listing.offers, "chat/completions", body, Some(Duration::from_secs(600)), None).await {
++            Ok((i, resp)) => {
++                let v: Value = resp.json().await?;
++                if v["choices"][0]["message"].is_object() {
++                    return Ok((i, v));
++                }
++                bail!("{} answered without a message: {}", listing.offers[i].provider, truncate(&v.to_string(), 300));
++            }
++            Err(f) if f.status == Some(429) && retries < 2 => {
++                retries += 1;
++                tokio::time::sleep(Duration::from_secs(f.retry_after.unwrap_or(15).min(30))).await;
++            }
++            Err(f) => bail!("{} returned {:?}: {}", f.provider, f.status, truncate(&f.body, 300)),
++        }
++    }
++}
++
++/// Works on `text`, the user's next message, continuing `transcript`.
++pub async fn run(task: Task<'_>, transcript: &mut Vec<Value>, text: &str) -> Outcome {
++    let mut out = Outcome { text: String::new(), end: End::Done, cost_micro: 0, steps: 0, commands: 0 };
++    let deadline = Instant::now() + task.cfg.task_timeout;
++
++    // Nothing runs in a sandbox that can't start or is over its size.
++    let ready = async {
++        task.sandboxes.ensure(task.tg_id).await?;
++        task.sandboxes.disk_used_mb(task.tg_id).await
++    };
++    match ready.await {
++        Ok(used) if used > task.cfg.sandbox.disk_mb => {
++            out.end = End::DiskFull(used);
++            return out;
++        }
++        Ok(_) => {}
++        Err(e) if e.downcast_ref::<Full>().is_some() => {
++            out.end = End::Busy;
++            return out;
++        }
++        Err(e) => {
++            tracing::error!(tg_id = task.tg_id, "the sandbox did not start: {e:#}");
++            out.end = End::SandboxFailed;
++            return out;
++        }
++    }
++
++    transcript.push(json!({ "role": "user", "content": text }));
++    trim_transcript(transcript, task.cfg.context_bytes);
++    let mut system = system_prompt(task.cfg, task.brand);
++    for extra in &task.instructions {
++        system.push_str("\n\n");
++        system.push_str(extra);
++    }
++    let tools = tools(task.cfg);
++
++    loop {
++        if out.steps >= task.cfg.max_steps {
++            out.end = End::StepLimit;
++            break;
++        }
++        if Instant::now() >= deadline {
++            out.end = End::TimeLimit;
++            break;
++        }
++        out.steps += 1;
++        let _ = task.events.send(Event::Step(out.steps)).await;
++
++        let mut messages = vec![json!({ "role": "system", "content": system })];
++        messages.extend(transcript.iter().cloned());
++        let mut body =
++            json!({ "model": task.listing.name, "messages": messages, "tools": tools, "tool_choice": "auto" });
++        if let Some(e) = task.effort {
++            body["reasoning_effort"] = json!(e);
++        }
++
++        // Size the step to the balance and hold its worst case, as for a chat answer.
++        // Agent work is paid from the paid balance only, never from trial credit.
++        let est_prompt = estimate_tokens(text_bytes(&body));
++        let available = match task.db.available_micro(task.tg_id).await {
++            Ok(a) => a,
++            Err(e) => {
++                tracing::error!("reading the balance failed: {e:#}");
++                out.end = End::ModelFailed;
++                break;
++            }
++        };
++        let plan = billing::plan(
++            &task.listing.card,
++            task.markup_permille,
++            available,
++            est_prompt,
++            None,
++            task.cfg.step_max_tokens,
++        );
++        let hold = match plan {
++            Some(ref p) => task.db.reserve(task.tg_id, p.hold_micro, false).await.ok().flatten(),
++            None => None,
++        };
++        let (Some(plan), Some(hold)) = (plan, hold) else {
++            out.end = End::LowBalance;
++            break;
++        };
++        body["max_tokens"] = json!(plan.max_tokens);
++
++        let started = Instant::now();
++        let answer = tokio::select! {
++            r = call_model(task.upstreams, task.listing, &body) => r,
++            _ = task.stop.notified() => {
++                out.end = End::Stopped;
++                break; // The hold is released as it drops.
++            }
++        };
++        let (i, v) = match answer {
++            Ok(a) => a,
++            Err(e) => {
++                tracing::error!(tg_id = task.tg_id, "agent model call failed: {e:#}");
++                out.end = End::ModelFailed;
++                break;
++            }
++        };
++        let offer = &task.listing.offers[i];
++        let message = &v["choices"][0]["message"];
++        let content = message["content"].as_str().unwrap_or("").trim().to_string();
++        let calls: Vec<Value> = message["tool_calls"].as_array().cloned().unwrap_or_default();
++
++        let usage = parse_usage(&v).unwrap_or(Usage {
++            prompt: est_prompt,
++            cached: 0,
++            completion: estimate_tokens(content.len() + text_bytes(&Value::Array(calls.clone()))),
++        });
++        let cost = billing::price(&task.listing.card, usage, task.markup_permille);
++        let settled = hold
++            .settle(Charge {
++                source: "agent",
++                api_key_id: None,
++                model: &task.listing.name,
++                provider: &offer.provider,
++                duration_ms: started.elapsed().as_millis() as i64,
++                usage,
++                cost_micro: cost,
++                upstream_micro: billing::upstream_cost(offer, usage),
++                use_bonus: false,
++                bot_id: Some(task.bot_id),
++            })
++            .await;
++        if let Err(e) = settled {
++            tracing::error!(tg_id = task.tg_id, "billing an agent step failed: {e:#}");
++        }
++        out.cost_micro += cost;
++
++        // The assistant's turn goes into the conversation as it came, with its calls.
++        let mut turn =
++            json!({ "role": "assistant", "content": if content.is_empty() { Value::Null } else { json!(content) } });
++        if !calls.is_empty() {
++            turn["tool_calls"] = json!(calls);
++        }
++        transcript.push(turn);
++
++        if calls.is_empty() {
++            out.text = content;
++            out.end = End::Done;
++            break;
++        }
++        if !content.is_empty() {
++            let _ = task.events.send(Event::Note(content)).await;
++        }
++
++        let mut halt = None;
++        for call in &calls {
++            let id = call["id"].as_str().unwrap_or("").to_string();
++            let name = call["function"]["name"].as_str().unwrap_or("");
++            let raw = call["function"]["arguments"].as_str().unwrap_or("{}");
++            // Once the task is over, the remaining calls still need an answer each.
++            let result = if halt.is_some() {
++                "Not run: the task was stopped.".to_string()
++            } else {
++                match serde_json::from_str::<Value>(if raw.trim().is_empty() { "{}" } else { raw }) {
++                    Err(e) => {
++                        format!("Error: the arguments are not valid JSON ({e}). Send them again as a JSON object.")
++                    }
++                    Ok(args) => match run_tool(&task, name, &args, &mut out.commands).await {
++                        Ok(ToolResult::Text(t)) => t,
++                        Ok(ToolResult::Stopped) => {
++                            halt = Some(End::Stopped);
++                            "Stopped by the user.".to_string()
++                        }
++                        Ok(ToolResult::OutOfMoney) => {
++                            halt = Some(End::LowBalance);
++                            "Not run: the user's balance ran out.".to_string()
++                        }
++                        Err(e) if e.downcast_ref::<Full>().is_some() => {
++                            halt = Some(End::Busy);
++                            "Not run: no sandbox is free right now.".to_string()
++                        }
++                        Err(e) => {
++                            tracing::error!(tg_id = task.tg_id, tool = name, "agent tool failed: {e:#}");
++                            format!("Error: the sandbox failed to run this ({e:#}).")
++                        }
++                    },
++                }
++            };
++            transcript.push(json!({ "role": "tool", "tool_call_id": id, "content": result }));
++        }
++        if let Some(end) = halt {
++            out.end = end;
++            break;
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn long_output_keeps_its_start_and_end() {
++        assert_eq!(clip("short", 100), "short");
++        let long: String = (0..1000).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
++        let c = clip(&long, 100);
++        assert!(c.starts_with(&long[..50]));
++        assert!(c.ends_with(&long[950..]));
++        assert!(c.contains("900 characters cut"));
++        // Never splits a character.
++        let korean = "가".repeat(500);
++        assert!(clip(&korean, 10).starts_with("가가가가가\n"));
++    }
++
++    #[test]
++    fn old_tasks_are_dropped_whole() {
++        let big = "x".repeat(1000);
++        let mut t = vec![
++            json!({ "role": "user", "content": "first" }),
++            json!({ "role": "assistant", "content": null, "tool_calls": [{ "id": "a" }] }),
++            json!({ "role": "tool", "tool_call_id": "a", "content": big }),
++            json!({ "role": "assistant", "content": "done" }),
++            json!({ "role": "user", "content": "second" }),
++            json!({ "role": "assistant", "content": "ok" }),
++        ];
++        trim_transcript(&mut t, 500);
++        assert_eq!(t.len(), 2);
++        assert_eq!(t[0]["content"], "second");
++        // The task in progress stays, however large.
++        let mut only = vec![json!({ "role": "user", "content": big })];
++        trim_transcript(&mut only, 10);
++        assert_eq!(only.len(), 1);
++    }
++
++    #[test]
++    fn sandbox_time_is_billed_by_the_second() {
++        assert_eq!(time_cost(0, 100.0), 0);
++        assert_eq!(time_cost(10_000, 60.0), 10_000); // $0.01 a minute
++        assert_eq!(time_cost(10_000, 1.5), 250);
++        assert_eq!(time_cost(10_000, 0.001), 1); // rounded up
++    }
++
++    #[test]
++    fn the_prompt_states_the_sandbox_as_it_is() {
++        let mut cfg = AgentConfig {
++            sandbox: SandboxConfig {
++                image: "i".into(),
++                runtime: None,
++                internet: false,
++                cpus: 1.0,
++                memory_mb: 1024,
++                pids: 256,
++                disk_mb: 2048,
++                cmd_timeout: Duration::from_secs(120),
++                max_running: 1,
++                idle_stop: Duration::from_secs(60),
++            },
++            max_steps: 30,
++            task_timeout: Duration::from_secs(900),
++            step_max_tokens: 8192,
++            price_per_min_micro: 0,
++            context_bytes: 200_000,
++            max_send_bytes: 50 * 1024 * 1024,
++        };
++        let p = system_prompt(&cfg, "Acme");
++        assert!(p.contains("Acme"));
++        assert!(p.contains("no network access"));
++        assert!(p.contains("120 seconds"));
++        assert!(!p.contains('{'), "unfilled placeholder in the agent prompt");
++        cfg.sandbox.internet = true;
++        assert!(system_prompt(&cfg, "Acme").contains("can reach the internet"));
++        assert_eq!(tools(&cfg).as_array().unwrap().len(), 3);
++    }
++}
+diff --git a/src/agent_prompt.md b/src/agent_prompt.md
+new file mode 100644
+index 0000000..9fc90d6
+--- /dev/null
++++ b/src/agent_prompt.md
+@@ -0,0 +1,26 @@
++You are the {brand} agent: an autonomous assistant that gets real work done on a computer. You have a private Linux machine (a Debian sandbox) and you act only through your tools. The user talks to you in a Telegram chat. They see your final message and the files you send them, and a short live list of the commands you run, but not the commands' output.
++
++# Your machine
++
++- You are the user `agent`, working in {workdir}. Everything you create there stays between tasks until the user resets the workspace. The rest of the system is read-only; /tmp is scratch space that is wiped when the sandbox restarts.
++- Installed: bash and the usual command-line tools, git, curl, wget, jq, ripgrep, zip/unzip, sqlite3, Python 3 with pip and venv, Node.js with npm, gcc/g++/make, ImageMagick, ffmpeg and pandoc.
++- {network}
++- Each command is killed after {timeout} seconds. The workspace may hold up to {disk} MB.
++- pip and npm install into your home folder (inside the workspace), so installed packages persist too.
++
++# How to work
++
++- Work autonomously until the task is fully done. Don't stop to ask for permission or confirmation; ask a question only when the request is truly ambiguous and a wrong guess would waste the user's money.
++- Look before you change: list folders, read files (in parts when they are large) and check what is installed before relying on it.
++- Use write_file to create or replace a file. For a small change to a large file, a targeted edit with a short Python or sed command is fine; read the file again afterwards to check it.
++- Run what you build: execute the script, run the tests, open the output. Fix what fails before you call the task done.
++- Never run interactive programs (editors, pagers, prompts, REPLs); pass flags such as -y and use non-interactive modes. A command that waits for input will hang until it is killed.
++- Start servers and other long-running processes in the background with their output sent to a file (nohup cmd > server.log 2>&1 &), or the command never returns. They stop when the sandbox goes idle.
++- If a command fails twice the same way, stop repeating it: read the error, change your approach or explain what is blocking you.
++- Deliver results with send_file: the report, the image, the fixed file, the zipped project. The user cannot reach the sandbox any other way. Send only what they need; at most {send_mb} MB per file.
++- Files the user sends in the chat are saved into {workdir}; their message tells you the name.
++
++# Your final message
++
++- When you are done, reply with a short message in the user's language: what you did, the result, and anything they must know (what failed, what to do next). Don't repeat file contents you have already sent.
++- Write for a phone screen: a few short paragraphs or a short list, Markdown allowed, code in fenced blocks.
+diff --git a/src/bot.rs b/src/bot.rs
+index 485cf4a..4804f82 100644
+--- a/src/bot.rs
++++ b/src/bot.rs
+@@ -3,12 +3,15 @@
+ //! Text is in the user's language (see `i18n`).
+ 
+ use crate::{
++    agent::{self, End, Event},
+     billing::{self, estimate_tokens, fmt_rate, fmt_usd, text_bytes, Usage},
+     cli::{self, Logins},
+     config::{usd_to_micro, Config, MenuStyle},
+     db::{now, Charge, Db, User},
+     i18n::{fill, Lang, Text},
+-    md, setup,
++    md,
++    sandbox::{FileError, Full, Sandboxes},
++    setup,
+     tg::{self, escape_html, CallbackQuery, Me, Message, PreCheckoutQuery, Tg, Update},
+     ui::{self, Screen},
+     wui,
+@@ -27,8 +30,8 @@ use std::{
+ };
+ 
+ /// Shown in Telegram's command list. Everything else is reachable from /menu.
+-fn commands(t: &Text) -> [(&'static str, &'static str); 9] {
+-    [
++fn commands(t: &Text, agent: bool) -> Vec<(&'static str, &'static str)> {
++    let mut list = vec![
+         ("menu", t.cmd_menu),
+         ("new", t.cmd_new),
+         ("model", t.cmd_model),
+@@ -38,7 +41,11 @@ fn commands(t: &Text) -> [(&'static str, &'static str); 9] {
+         ("apikey", t.cmd_apikey),
+         ("setup", t.cmd_setup),
+         ("help", t.cmd_help),
+-    ]
++    ];
++    if agent {
++        list.insert(1, ("agent", t.cmd_agent));
++    }
++    list
+ }
+ 
+ /// How long a new key stays available to fill into setup guides.
+@@ -184,6 +191,13 @@ pub struct BotApp {
+     checks: Mutex<HashMap<i64, Challenge>>,
+     /// Command-line sign-ins waiting for their user to confirm here. Shared with the API.
+     logins: Arc<Logins>,
++    /// The agent's sandboxes, when the agent is on. Shared by all bots.
++    sandboxes: Option<Sandboxes>,
++    /// Each user's conversation with the agent, tool calls included. Memory only:
++    /// after a restart the agent starts fresh, with the files still there.
++    transcripts: Mutex<HashMap<i64, Vec<Value>>>,
++    /// The stop button of each running agent task, by user.
++    agent_stops: Mutex<HashMap<i64, Arc<Notify>>>,
+ }
+ 
+ /// Removes the user from the busy set when the request finishes, even on error.
+@@ -364,13 +378,122 @@ impl Reply {
+     }
+ }
+ 
++/// Files the bot takes into the agent's workspace. Telegram lets bots download up to 20 MB.
++const MAX_UPLOAD_BYTES: usize = 20 * 1024 * 1024;
++/// Files listed by /files.
++const FILES_SHOWN: usize = 30;
++/// Lines of the agent's progress kept on screen.
++const PROGRESS_LINES: usize = 12;
++/// How often the agent's progress message is updated, at most.
++const PROGRESS_INTERVAL: Duration = Duration::from_millis(1500);
++
++/// A file name the user sent, made safe to save: no folders, no hidden files.
++fn safe_file_name(name: Option<&str>, fallback: &str) -> String {
++    let base = name.unwrap_or("").rsplit(['/', '\\']).next().unwrap_or("").trim().trim_start_matches('.');
++    let clean: String = base.chars().filter(|c| !c.is_control()).take(120).collect();
++    if clean.is_empty() { format!("file_{fallback}") } else { clean }
++}
++
++/// `1536` → `1.5 KB`.
++fn fmt_bytes(n: u64) -> String {
++    match n {
++        0..1024 => format!("{n} B"),
++        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
++        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
++    }
++}
++
++fn at_chat(at: Target) -> i64 {
++    match at {
++        Target::New(chat) | Target::Edit(chat, _) => chat,
++    }
++}
++
++/// What the agent has done so far, as shown in its progress message.
++struct Progress {
++    started: Instant,
++    step: usize,
++    lines: Vec<String>,
++    last_shown: Option<Instant>,
++}
++
++impl Progress {
++    fn new() -> Self {
++        Self { started: Instant::now(), step: 0, lines: Vec::new(), last_shown: None }
++    }
++
++    fn line(&mut self, line: String) {
++        self.lines.push(line);
++        if self.lines.len() > PROGRESS_LINES {
++            self.lines.remove(0);
++        }
++    }
++
++    fn event(&mut self, event: Event) {
++        match event {
++            Event::Step(n) => self.step = n,
++            Event::Note(text) => {
++                let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
++                self.line(format!("💭 <i>{}</i>", escape_html(&ui::truncate(first.trim(), 90))));
++            }
++            Event::Command(cmd) => {
++                let first = cmd.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
++                let more = if cmd.trim().lines().count() > 1 { " …" } else { "" };
++                self.line(format!("⏳ <code>{}</code>{more}", escape_html(&ui::truncate(first, 70))));
++            }
++            Event::CommandDone { code, secs, timed_out } => {
++                let mark = match code {
++                    _ if timed_out => "⏱",
++                    Some(0) => "✅",
++                    Some(_) => "⚠️",
++                    None => "⏹",
++                };
++                if let Some(last) = self.lines.iter_mut().rev().find(|l| l.starts_with('⏳')) {
++                    *last = format!("{mark}{} <i>{secs:.1}s</i>", &last['⏳'.len_utf8()..]);
++                }
++            }
++            Event::Wrote { path, bytes } => {
++                self.line(format!("📝 {} · {}", escape_html(&ui::truncate(&path, 60)), fmt_bytes(bytes as u64)))
++            }
++            Event::File { name, .. } => self.line(format!("📎 {}", escape_html(&name))),
++        }
++    }
++
++    /// Time to update the message (Telegram allows about one edit a second per chat).
++    fn due(&mut self) -> bool {
++        let due = self.last_shown.is_none_or(|at| at.elapsed() >= PROGRESS_INTERVAL);
++        if due {
++            self.last_shown = Some(Instant::now());
++        }
++        due
++    }
++
++    fn html(&self, t: &Text) -> String {
++        let secs = self.started.elapsed().as_secs();
++        let time = format!("{}:{:02}", secs / 60, secs % 60);
++        self.html_with_head(&fill(t.agent_working, &[("step", &self.step.max(1).to_string()), ("time", &time)]))
++    }
++
++    fn html_with_head(&self, head: &str) -> String {
++        if self.lines.is_empty() { head.to_string() } else { format!("{head}\n\n{}", self.lines.join("\n")) }
++    }
++}
++
+ /// A one-line message with a single button.
+ fn notice(html: String, label: &str, data: &str) -> Screen {
+     Screen { html, kb: vec![vec![(label.to_string(), data.to_string())]] }
+ }
+ 
+ impl BotApp {
+-    pub fn new(tg: Tg, me: Me, db: Db, cfg: Config, upstreams: Upstreams, logins: Arc<Logins>) -> Self {
++    pub fn new(
++        tg: Tg,
++        me: Me,
++        db: Db,
++        cfg: Config,
++        upstreams: Upstreams,
++        logins: Arc<Logins>,
++        sandboxes: Option<Sandboxes>,
++    ) -> Self {
+         Self {
+             tg,
+             me,
+@@ -378,6 +501,9 @@ impl BotApp {
+             cfg,
+             upstreams,
+             logins,
++            sandboxes,
++            transcripts: Default::default(),
++            agent_stops: Default::default(),
+             busy: Default::default(),
+             pending: Default::default(),
+             fresh_keys: Default::default(),
+@@ -391,9 +517,10 @@ impl BotApp {
+     /// Registers the command list: English for everyone, then each other language
+     /// for the users whose Telegram app is set to it.
+     pub async fn register_commands(&self) -> Result<()> {
+-        self.tg.set_my_commands(&commands(Lang::En.t()), None).await?;
++        let agent = self.sandboxes.is_some();
++        self.tg.set_my_commands(&commands(Lang::En.t(), agent), None).await?;
+         for lang in Lang::ALL.iter().filter(|l| **l != Lang::En) {
+-            self.tg.set_my_commands(&commands(lang.t()), Some(lang.code())).await?;
++            self.tg.set_my_commands(&commands(lang.t(), agent), Some(lang.code())).await?;
+         }
+         Ok(())
+     }
+@@ -608,6 +735,10 @@ impl BotApp {
+     /// A message from a user who may use the bot: a photo, a command, or chat.
+     async fn on_message(self: &Arc<Self>, user: User, msg: Message) -> Result<()> {
+         let chat = msg.chat.id;
++        if self.agent_active(&user) && msg.text.as_deref().is_none_or(|t| !t.starts_with('/')) {
++            self.pending.lock().unwrap().remove(&user.tg_id);
++            return self.on_agent_message(&user, &msg).await;
++        }
+         let images = images_of(&msg);
+         if !images.is_empty() {
+             self.pending.lock().unwrap().remove(&user.tg_id);
+@@ -911,6 +1042,288 @@ impl BotApp {
+         Ok(())
+     }
+ 
++    // ---------------- the agent ----------------
++    // A model with a Linux sandbox of its own (see `agent` and `sandbox`). In agent
++    // mode every message is a task for it; files sent are saved into the sandbox.
++
++    /// Whether this user's messages go to the agent.
++    fn agent_active(&self, user: &User) -> bool {
++        user.agent_mode && self.sandboxes.is_some()
++    }
++
++    /// `/agent` and the menu button: switches agent mode on and says what it is.
++    async fn agent_on(&self, user: &User, chat: i64) -> Result<()> {
++        let t = user.lang.t();
++        let Some(agent) = &self.cfg.agent else {
++            return self.tg.send_text(chat, t.agent_unavailable).await;
++        };
++        self.db.set_agent_mode(user.tg_id, true).await?;
++        let network = if agent.sandbox.internet { t.agent_net_on } else { t.agent_net_none };
++        let html = fill(t.agent_intro, &[("network", network), ("price", &fmt_usd(agent.price_per_min_micro))]);
++        self.show(Target::New(chat), ui::agent_screen(t, html)).await
++    }
++
++    /// The agent's buttons: `stop`, `off`, `files`, `reset` (asks), `RESET` (does it), or none (switch on).
++    async fn agent_tap(&self, q: &CallbackQuery, arg: &str) -> Result<Option<String>> {
++        let Some(msg) = &q.message else { return Ok(None) };
++        let user = self.user(&q.from).await?;
++        if user.banned {
++            return Ok(None);
++        }
++        let (chat, t) = (msg.chat.id, user.lang.t());
++        let here = Target::Edit(chat, msg.message_id);
++        match arg {
++            "stop" => {
++                if let Some(stop) = self.agent_stops.lock().unwrap().get(&user.tg_id) {
++                    stop.notify_one();
++                }
++                Ok(Some(t.agent_stopped.to_string()))
++            }
++            "off" => {
++                self.db.set_agent_mode(user.tg_id, false).await?;
++                self.tg.send_text(chat, t.agent_off).await?;
++                Ok(None)
++            }
++            _ if self.sandboxes.is_none() => Ok(Some(t.agent_unavailable.to_string())),
++            "files" => {
++                self.agent_files(&user, Target::New(chat)).await?;
++                Ok(None)
++            }
++            "reset" => {
++                self.show(Target::New(chat), ui::agent_reset_confirm(t)).await?;
++                Ok(None)
++            }
++            "RESET" => {
++                if self.agent_stops.lock().unwrap().contains_key(&user.tg_id) {
++                    return Ok(Some(t.busy.to_string()));
++                }
++                self.sandboxes.as_ref().unwrap().reset(user.tg_id).await?;
++                self.transcripts.lock().unwrap().remove(&user.tg_id);
++                tracing::info!(tg_id = user.tg_id, "sandbox reset");
++                self.show(here, notice(t.agent_reset_done.to_string(), t.open_menu, "m")).await?;
++                Ok(None)
++            }
++            _ => {
++                self.agent_on(&user, chat).await?;
++                Ok(None)
++            }
++        }
++    }
++
++    /// A message in agent mode: a file to save, or a task.
++    async fn on_agent_message(self: &Arc<Self>, user: &User, msg: &Message) -> Result<()> {
++        let chat = msg.chat.id;
++        let t = user.lang.t();
++        let caption = msg.caption.as_deref().unwrap_or("").trim();
++        // A file or a photo goes into the workspace; its caption, if any, is the task.
++        let upload = match (&msg.document, images_of(msg).into_iter().next()) {
++            (Some(doc), _) => Some((doc.file_id.clone(), doc.file_size, safe_file_name(doc.file_name.as_deref(), &doc.file_unique_id))),
++            (None, Some(photo)) => Some((photo.file_id, None, format!("photo_{}.jpg", photo.uid))),
++            (None, None) => None,
++        };
++        if let Some((file_id, size, name)) = upload {
++            let mb = (MAX_UPLOAD_BYTES / (1024 * 1024)).to_string();
++            if size.is_some_and(|n| n as usize > MAX_UPLOAD_BYTES) {
++                return self.tg.send_text(chat, &fill(t.agent_upload_failed, &[("mb", &mb)])).await;
++            }
++            let sandboxes = self.sandboxes.as_ref().unwrap();
++            let saved = async {
++                let data = self.tg.download(&file_id, MAX_UPLOAD_BYTES).await?;
++                sandboxes.ensure(user.tg_id).await?;
++                sandboxes.write_file(user.tg_id, &name, &data).await
++            };
++            match saved.await {
++                Ok(()) => {}
++                Err(e) if e.downcast_ref::<Full>().is_some() => return self.tg.send_text(chat, t.agent_busy).await,
++                Err(e) => {
++                    tracing::warn!(tg_id = user.tg_id, "saving an upload failed: {e:#}");
++                    return self.tg.send_text(chat, &fill(t.agent_upload_failed, &[("mb", &mb)])).await;
++                }
++            }
++            if caption.is_empty() {
++                return self.tg.send_html(chat, &fill(t.agent_saved, &[("name", &escape_html(&name))])).await;
++            }
++            let task = format!("{caption}\n\n[The user sent a file, saved as {name}]");
++            return self.on_agent(user, chat, &task).await;
++        }
++        match msg.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
++            Some(text) => self.on_agent(user, chat, text).await,
++            None => self.tg.send_text(chat, t.only_text).await,
++        }
++    }
++
++    /// Runs one task: shows the agent's progress live, sends the files it hands
++    /// over, and then its answer.
++    async fn on_agent(&self, user: &User, chat: i64, text: &str) -> Result<()> {
++        let t = user.lang.t();
++        let (Some(sandboxes), Some(agent_cfg)) = (&self.sandboxes, &self.cfg.agent) else {
++            return self.tg.send_text(chat, t.agent_unavailable).await;
++        };
++        let acquired = self.busy.lock().unwrap().insert(user.tg_id);
++        if !acquired {
++            return self.tg.send_text(chat, t.busy).await;
++        }
++        let _guard = BusyGuard { set: self.busy.clone(), id: user.tg_id };
++
++        let model_name = user.model.as_deref().unwrap_or(&self.cfg.default_model);
++        let Some(listing) = self.db.listing(model_name).await? else {
++            let html = fill(t.model_gone, &[("model", &escape_html(model_name))]);
++            return self.show(Target::New(chat), notice(html, t.b_other_model, "ml:0")).await;
++        };
++        let low_balance = |user: &User| notice(fill(t.agent_low_balance, &[("balance", &fmt_usd(user.available()))]), t.b_topup, "t");
++        if user.available() <= 0 {
++            return self.show(Target::New(chat), low_balance(user)).await;
++        }
++
++        let stop_kb: tg::Keyboard = vec![vec![(t.b_stop.to_string(), "ag:stop".to_string())]];
++        let mut progress = Progress::new();
++        let status = self.tg.send_menu_id(chat, &progress.html(t), &stop_kb).await?;
++        let stop = Arc::new(Notify::new());
++        self.agent_stops.lock().unwrap().insert(user.tg_id, stop.clone());
++        let mut transcript = self.transcripts.lock().unwrap().remove(&user.tg_id).unwrap_or_default();
++
++        let (tx, mut rx) = mpsc::channel::<Event>(64);
++        let task = agent::Task {
++            db: &self.db,
++            upstreams: &self.upstreams,
++            sandboxes,
++            cfg: agent_cfg,
++            markup_permille: self.cfg.markup_permille,
++            brand: &self.cfg.brand,
++            tg_id: user.tg_id,
++            bot_id: self.me.id,
++            listing: &listing,
++            effort: user.effort.as_deref(),
++            instructions: [&self.cfg.system_prompt, &user.system_prompt].into_iter().flatten().map(String::as_str).collect(),
++            events: tx,
++            stop: &stop,
++        };
++        let mut tick = tokio::time::interval(Duration::from_secs(2));
++        let mut shown = String::new();
++        // In a block of its own, so the task lets go of the transcript when it ends.
++        let outcome = {
++            // On the heap: the task's state is large, and a worker thread's stack is not.
++            let mut work = Box::pin(agent::run(task, &mut transcript, text));
++            loop {
++                tokio::select! {
++                    outcome = &mut work => break outcome,
++                    Some(event) = rx.recv() => self.agent_event(chat, &mut progress, event).await,
++                    _ = tick.tick() => {}
++                }
++                let html = progress.html(t);
++                if html != shown && progress.due() {
++                    if let Err(e) = self.tg.edit_menu(chat, status, &html, &stop_kb).await {
++                        tracing::warn!("updating the agent's progress failed: {e:#}");
++                    }
++                    shown = html;
++                }
++            }
++        };
++        // Files handed over in the last step.
++        while let Ok(event) = rx.try_recv() {
++            self.agent_event(chat, &mut progress, event).await;
++        }
++        self.agent_stops.lock().unwrap().remove(&user.tg_id);
++        self.transcripts.lock().unwrap().insert(user.tg_id, transcript);
++        tracing::info!(tg_id = user.tg_id, steps = outcome.steps, commands = outcome.commands, cost = outcome.cost_micro, end = ?outcome.end, "agent task finished");
++
++        // The progress message keeps the list of what was done, under how it ended.
++        let head = match outcome.end {
++            End::Stopped => t.agent_stopped.to_string(),
++            _ => fill(t.agent_done, &[("steps", &outcome.steps.to_string()), ("cost", &fmt_usd(outcome.cost_micro))]),
++        };
++        let _ = self.tg.edit_menu(chat, status, &progress.html_with_head(&head), &Vec::new()).await;
++
++        let user = self.fresh(user).await?;
++        match outcome.end {
++            End::Done => {
++                let answer = if outcome.text.trim().is_empty() { t.agent_empty_reply.to_string() } else { outcome.text };
++                Reply::new(chat, t.thinking).finish(&self.tg, answer, "").await
++            }
++            End::Stopped => Ok(()),
++            End::LowBalance => self.show(Target::New(chat), low_balance(&user)).await,
++            End::StepLimit => self.tg.send_text(chat, &fill(t.agent_step_limit, &[("steps", &outcome.steps.to_string())])).await,
++            End::TimeLimit => self.tg.send_text(chat, t.agent_time_limit).await,
++            End::DiskFull(used) => {
++                let html = fill(t.agent_disk_full, &[("used", &used.to_string()), ("limit", &agent_cfg.sandbox.disk_mb.to_string())]);
++                self.show(Target::New(chat), Screen { html, kb: vec![vec![(t.b_files.to_string(), "ag:files".to_string())]] }).await
++            }
++            End::Busy => self.tg.send_text(chat, t.agent_busy).await,
++            End::ModelFailed => self.tg.send_text(chat, t.err_model).await,
++            End::SandboxFailed => self.tg.send_text(chat, t.agent_failed).await,
++        }
++    }
++
++    /// Records one step of progress; a file the agent hands over is sent at once.
++    async fn agent_event(&self, chat: i64, progress: &mut Progress, event: Event) {
++        match event {
++            Event::File { name, data, caption } => {
++                progress.line(format!("📎 {}", escape_html(&ui::truncate(&name, 60))));
++                if let Err(e) = self.tg.send_document(chat, &name, data, caption.as_deref()).await {
++                    tracing::warn!("sending the agent's file failed: {e:#}");
++                }
++            }
++            other => progress.event(other),
++        }
++    }
++
++    /// `/files`: what is in the workspace.
++    async fn agent_files(&self, user: &User, at: Target) -> Result<()> {
++        let t = user.lang.t();
++        let sandboxes = self.sandboxes.as_ref().unwrap();
++        let listed = async {
++            sandboxes.ensure(user.tg_id).await?;
++            sandboxes.list_files(user.tg_id, FILES_SHOWN).await
++        };
++        let (files, total) = match listed.await {
++            Ok(l) => l,
++            Err(e) if e.downcast_ref::<Full>().is_some() => return self.tg.send_text(at_chat(at), t.agent_busy).await,
++            Err(e) => return Err(e),
++        };
++        let kb = vec![vec![(t.b_agent_reset.to_string(), "ag:reset".to_string()), (t.b_back_chat.to_string(), "ag:off".to_string())]];
++        if total == 0 {
++            return self.show(at, Screen { html: t.agent_files_empty.to_string(), kb }).await;
++        }
++        let mut html = fill(t.agent_files_title, &[("count", &total.to_string())]);
++        html.push('\n');
++        for (size, path) in &files {
++            html.push_str(&format!("\n<code>{}</code> · {}", escape_html(&ui::truncate(path, 80)), fmt_bytes(*size)));
++        }
++        if total > files.len() {
++            html.push_str(&format!("\n{}", fill(t.agent_files_more, &[("more", &(total - files.len()).to_string())])));
++        }
++        html.push_str(&format!("\n\n{}", t.agent_files_hint));
++        self.show(at, Screen { html, kb }).await
++    }
++
++    /// `/get <path>`: sends a file from the workspace.
++    async fn agent_get(&self, user: &User, chat: i64, path: &str) -> Result<()> {
++        let t = user.lang.t();
++        if path.is_empty() {
++            return self.tg.send_text(chat, t.agent_get_usage).await;
++        }
++        let sandboxes = self.sandboxes.as_ref().unwrap();
++        let max = self.cfg.agent.as_ref().map_or(0, |a| a.max_send_bytes);
++        let read = async {
++            sandboxes.ensure(user.tg_id).await?;
++            sandboxes.read_file(user.tg_id, path, max).await
++        };
++        match read.await {
++            Ok(data) => {
++                let name = path.rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("file");
++                self.tg.send_document(chat, name, data, None).await
++            }
++            Err(e) => match e.downcast_ref::<FileError>() {
++                Some(FileError::Missing) => self.tg.send_text(chat, t.agent_get_missing).await,
++                Some(FileError::TooBig(_)) => {
++                    self.tg.send_text(chat, &fill(t.agent_get_too_big, &[("mb", &(max / (1024 * 1024)).to_string())])).await
++                }
++                None if e.downcast_ref::<Full>().is_some() => self.tg.send_text(chat, t.agent_busy).await,
++                None => Err(e),
++            },
++        }
++    }
++
+     // ---------------- the menu widget ----------------
+     // The menu is one message with a widget in it (see `wui`). A tap in the widget
+     // arrives here as an action, the same strings the buttons use, and is answered
+@@ -1087,6 +1500,10 @@ impl BotApp {
+                 self.send_guide(user, chat, arg).await?;
+                 wui::with_toast(wui::guides(t, self.fresh_key(id).is_some()), t.w_t_sent)
+             }
++            "ag" if self.sandboxes.is_some() => {
++                self.agent_on(user, chat).await?;
++                wui::with_toast(self.widget_home(user).await?, t.w_agent)
++            }
+             "t" => wui::topup(user, &self.cfg),
+             "T" => {
+                 let refused = match arg.parse::<i64>() {
+@@ -1124,6 +1541,17 @@ impl BotApp {
+             };
+             return self.tg.answer_callback(&q.id, toast.as_deref()).await;
+         }
++        // The agent's buttons work the same in every menu style.
++        if let Some(arg) = q.data.as_deref().and_then(|d| d.strip_prefix("ag")).filter(|a| a.is_empty() || a.starts_with(':')) {
++            let toast = match self.agent_tap(&q, arg.trim_start_matches(':')).await {
++                Ok(toast) => toast,
++                Err(e) => {
++                    tracing::error!("agent button failed: {e:#}");
++                    Some(Lang::resolve(None, q.from.language_code.as_deref()).t().p_error.to_string())
++                }
++            };
++            return self.tg.answer_callback(&q.id, toast.as_deref()).await;
++        }
+         let rich = match self.rich_callback(&q).await {
+             Ok(handled) => handled,
+             Err(e) => {
+@@ -1446,6 +1874,19 @@ impl BotApp {
+                 self.tg.send_html(chat, &html).await
+             }
+             "cancel" => self.tg.send_text(chat, t.cancelled).await,
++            "agent" => self.agent_on(user, chat).await,
++            "chat" if user.agent_mode => {
++                self.db.set_agent_mode(user.tg_id, false).await?;
++                self.tg.send_text(chat, t.agent_off).await
++            }
++            "files" | "get" | "reset" if self.sandboxes.is_none() => self.tg.send_text(chat, t.agent_unavailable).await,
++            "files" => self.agent_files(user, Target::New(chat)).await,
++            "get" => self.agent_get(user, chat, args).await,
++            "reset" => self.show(at, ui::agent_reset_confirm(t)).await,
++            "new" if self.agent_active(user) => {
++                self.transcripts.lock().unwrap().remove(&user.tg_id);
++                self.tg.send_text(chat, t.agent_new).await
++            }
+             "new" => {
+                 self.db.clear_history(user.tg_id, self.me.id).await?;
+                 self.tg.send_text(chat, t.new_chat).await
+diff --git a/src/config.rs b/src/config.rs
+index 6dc9ade..5dee3e3 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -1,5 +1,6 @@
++use crate::{agent::AgentConfig, sandbox::SandboxConfig};
+ use anyhow::{bail, Result};
+-use std::{collections::HashSet, env, str::FromStr};
++use std::{collections::HashSet, env, str::FromStr, time::Duration};
+ 
+ /// The providers this gateway can resell. They share the OpenAI chat format but
+ /// differ in how they publish prices and balances.
+@@ -86,6 +87,8 @@ pub struct Config {
+     pub pay_stars: bool,
+     /// How the menu is shown. Each style falls back to the next when Telegram refuses it.
+     pub menu: MenuStyle,
++    /// The agent (a model working in a sandbox per user), when switched on.
++    pub agent: Option<AgentConfig>,
+ }
+ 
+ fn opt(name: &str) -> Option<String> {
+@@ -105,6 +108,52 @@ where
+     }
+ }
+ 
++fn switch(name: &str, default: bool) -> Result<bool> {
++    match opt(name).map(|v| v.trim().to_lowercase()) {
++        None => Ok(default),
++        Some(v) if matches!(v.as_str(), "on" | "true" | "1" | "yes") => Ok(true),
++        Some(v) if matches!(v.as_str(), "off" | "false" | "0" | "no") => Ok(false),
++        Some(v) => bail!("{name} must be on or off, not {v:?}"),
++    }
++}
++
++/// The agent's settings (`AGENT_*`), or None when `AGENT` is off.
++fn agent_config() -> Result<Option<AgentConfig>> {
++    if !switch("AGENT", false)? {
++        return Ok(None);
++    }
++    let internet = match opt("AGENT_NETWORK").unwrap_or_default().trim().to_lowercase().as_str() {
++        "" | "none" | "off" => false,
++        "internet" | "on" => true,
++        other => bail!("AGENT_NETWORK must be none or internet, not {other:?}"),
++    };
++    let secs = |name: &str, default: u64| -> Result<Duration> { Ok(Duration::from_secs(parse_or(name, default)?.max(1))) };
++    let price: f64 = parse_or("AGENT_PRICE_PER_MINUTE", 0.01)?;
++    if !(price >= 0.0 && price.is_finite()) {
++        bail!("AGENT_PRICE_PER_MINUTE must be zero or more");
++    }
++    Ok(Some(AgentConfig {
++        sandbox: SandboxConfig {
++            image: opt("AGENT_IMAGE").unwrap_or_else(|| "monad-agent:latest".into()),
++            runtime: opt("AGENT_RUNTIME"),
++            internet,
++            cpus: parse_or("AGENT_CPUS", 1.0)?,
++            memory_mb: parse_or("AGENT_MEMORY_MB", 1024)?,
++            pids: parse_or("AGENT_PIDS", 256)?,
++            disk_mb: parse_or("AGENT_DISK_MB", 2048)?,
++            cmd_timeout: secs("AGENT_COMMAND_TIMEOUT", 120)?,
++            max_running: parse_or("AGENT_MAX_RUNNING", 10)?,
++            idle_stop: Duration::from_secs(parse_or::<u64>("AGENT_IDLE_MINUTES", 15)?.max(1) * 60),
++        },
++        max_steps: parse_or("AGENT_MAX_STEPS", 30)?,
++        task_timeout: secs("AGENT_TASK_TIMEOUT", 900)?,
++        step_max_tokens: parse_or("AGENT_MAX_TOKENS", 8192)?,
++        price_per_min_micro: usd_to_micro(price),
++        context_bytes: parse_or::<usize>("AGENT_CONTEXT_KB", 200)? * 1024,
++        max_send_bytes: 50 * 1024 * 1024,
++    }))
++}
++
+ /// Every bot token from `TELEGRAM_BOT_TOKENS` (separated by commas, spaces or
+ /// newlines) and `TELEGRAM_BOT_TOKEN`, without repeats. At least one.
+ fn bot_tokens(many: Option<&str>, one: Option<&str>) -> Result<Vec<String>> {
+@@ -198,6 +247,7 @@ impl Config {
+                 "classic" => MenuStyle::Classic,
+                 other => bail!("MENU_STYLE must be rich, widget or classic, not {other:?}"),
+             },
++            agent: agent_config()?,
+         })
+     }
+ 
+@@ -225,6 +275,7 @@ impl Config {
+             max_keys_per_user: 5,
+             pay_stars: true,
+             menu: MenuStyle::Rich,
++            agent: None,
+         }
+     }
+ 
+diff --git a/src/db.rs b/src/db.rs
+index 8f6e1c5..af1c7de 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -90,7 +90,7 @@ CREATE TABLE IF NOT EXISTS chat_history (
+ CREATE TABLE IF NOT EXISTS usage_log (
+     id              INTEGER PRIMARY KEY AUTOINCREMENT,
+     tg_id           INTEGER NOT NULL,
+-    source          TEXT NOT NULL,          -- 'chat' or 'api'
++    source          TEXT NOT NULL,          -- 'chat', 'agent' or 'api'
+     api_key_id      INTEGER,
+     model           TEXT NOT NULL,
+     provider        TEXT NOT NULL,          -- which provider served it
+@@ -147,6 +147,8 @@ pub struct User {
+     #[sqlx(rename = "lang")]
+     pub lang_choice: Option<String>,
+     pub banned: bool,
++    /// Messages go to the agent (a model working in a sandbox) instead of plain chat.
++    pub agent_mode: bool,
+     /// The language to answer in: their choice, else their Telegram app's. Not stored.
+     #[sqlx(skip)]
+     pub lang: Lang,
+@@ -396,6 +398,7 @@ impl Db {
+         db.add_column("chat_history", "bot_id", "INTEGER NOT NULL DEFAULT 0").await?;
+         db.add_column("usage_log", "bot_id", "INTEGER").await?;
+         db.add_column("payments", "bot_id", "INTEGER").await?;
++        db.add_column("users", "agent_mode", "INTEGER NOT NULL DEFAULT 0").await?;
+         sqlx::raw_sql(
+             "DROP INDEX IF EXISTS idx_history_user;
+              CREATE INDEX IF NOT EXISTS idx_history_user_bot ON chat_history(tg_id, bot_id, id);
+@@ -483,7 +486,7 @@ impl Db {
+         }
+         let mut user = sqlx::query_as::<_, User>(
+             "SELECT tg_id, balance_micro, reserved_micro, bonus_micro, bonus_granted_at, human_at, model, effort,
+-                    system_prompt, show_cost, lang, tg_lang, banned
++                    system_prompt, show_cost, lang, tg_lang, banned, agent_mode
+              FROM users WHERE tg_id = ?",
+         )
+         .bind(tg_id)
+@@ -530,6 +533,19 @@ impl Db {
+         Ok(())
+     }
+ 
++    pub async fn set_agent_mode(&self, tg_id: i64, on: bool) -> Result<()> {
++        sqlx::query("UPDATE users SET agent_mode = ? WHERE tg_id = ?").bind(on).bind(tg_id).execute(&self.pool).await?;
++        Ok(())
++    }
++
++    /// The paid balance not held by running requests.
++    pub async fn available_micro(&self, tg_id: i64) -> Result<i64> {
++        Ok(sqlx::query_scalar("SELECT balance_micro - reserved_micro FROM users WHERE tg_id = ?")
++            .bind(tg_id)
++            .fetch_one(&self.pool)
++            .await?)
++    }
++
+     pub async fn set_show_cost(&self, tg_id: i64, show: bool) -> Result<()> {
+         sqlx::query("UPDATE users SET show_cost = ? WHERE tg_id = ?")
+             .bind(show)
+@@ -976,7 +992,7 @@ impl Db {
+         .fetch_all(&self.pool)
+         .await?;
+         let (chat_micro, api_micro): (i64, i64) = sqlx::query_as(
+-            "SELECT COALESCE(SUM(CASE WHEN source = 'chat' THEN cost_micro END), 0),
++            "SELECT COALESCE(SUM(CASE WHEN source IN ('chat', 'agent') THEN cost_micro END), 0),
+                     COALESCE(SUM(CASE WHEN source = 'api' THEN cost_micro END), 0)
+              FROM usage_log WHERE tg_id = ? AND created_at >= ?",
+         )
+diff --git a/src/i18n.rs b/src/i18n.rs
+index c5c05a5..c965201 100644
+--- a/src/i18n.rs
++++ b/src/i18n.rs
+@@ -459,6 +459,42 @@ texts! {
+     help:
+         "<b>Chat</b>\nJust send a message. You can also send photos to models marked 🖼. /new starts a fresh conversation.\n\n<b>Settings</b>\n/menu shows your balance and every setting as buttons: the model, how hard it thinks, your own instructions, the language, and more.\n\n<b>Use it in your own programs</b>\n/apikey creates a key, then pick your tool for ready-to-paste settings (Claude Code, Codex, OpenCode, SDKs). Works with OpenAI and Anthropic style APIs.\nBase URL: <code>{url}</code>\n\n<b>Money</b>\nYou pay per token from one balance, for chat and API alike. /usage shows what you've used, /topup adds balance.",
+         "<b>채팅</b>\n메시지를 보내면 됩니다. 🖼 표시가 있는 모델에는 사진도 보낼 수 있습니다. /new 로 새 대화를 시작합니다.\n\n<b>설정</b>\n/menu 에서 잔액과 모든 설정을 버튼으로 볼 수 있습니다. 모델, 생각 강도, 나만의 지시문, 언어 등을 바꿉니다.\n\n<b>내 프로그램에서 쓰기</b>\n/apikey 로 키를 만든 뒤 도구를 고르면, 붙여넣기만 하면 되는 설정을 받습니다(Claude Code, Codex, OpenCode, SDK). OpenAI와 Anthropic 형식 API를 모두 지원합니다.\nBase URL: <code>{url}</code>\n\n<b>요금</b>\n채팅과 API 모두 하나의 잔액에서 토큰만큼 차감됩니다. /usage 로 사용량을 보고, /topup 으로 충전합니다.";
++    // ---- the agent ----
++    cmd_agent: "Let the agent work on a computer for you", "에이전트가 컴퓨터로 직접 작업";
++    b_agent: "🖥 Agent", "🖥 에이전트";
++    w_agent: "Agent", "에이전트";
++    b_stop: "⏹ Stop", "⏹ 중지";
++    b_files: "📁 Files", "📁 파일";
++    b_agent_reset: "🗑 Reset", "🗑 초기화";
++    b_back_chat: "💬 Normal chat", "💬 일반 채팅";
++    b_reset_yes: "🗑 Delete everything", "🗑 모두 삭제";
++    agent_intro: "🖥 <b>Agent mode is on</b>\n\nYour messages now go to the agent. It has a Linux computer of its own and works on your task by itself: it writes and runs code, handles files and sends you the results.\n\n• Send it files to work on.\n• {network}\n• Paid from your balance: the model's tokens plus {price} per minute of running commands. Trial credit doesn't count.\n\n/files lists your files · /reset deletes them · /chat goes back to normal chat", "🖥 <b>에이전트 모드를 켰습니다</b>\n\n이제 메시지는 에이전트에게 갑니다. 에이전트는 자기만의 리눅스 컴퓨터에서 맡긴 일을 스스로 처리합니다. 코드를 쓰고 실행하고, 파일을 다루고, 결과를 보내 드립니다.\n\n• 작업할 파일을 보내도 됩니다.\n• {network}\n• 잔액에서 차감됩니다: 모델 토큰 요금에 더해, 명령을 실행한 시간 1분마다 {price}. 체험 크레딧으로는 쓸 수 없습니다.\n\n/files 파일 목록 · /reset 파일 삭제 · /chat 일반 채팅으로";
++    agent_net_none: "Its computer has no internet access.", "에이전트의 컴퓨터는 인터넷에 연결되어 있지 않습니다.";
++    agent_net_on: "Its computer can use the internet.", "에이전트의 컴퓨터는 인터넷을 쓸 수 있습니다.";
++    agent_off: "💬 Back to normal chat. The agent's files are kept; /agent switches back.", "💬 일반 채팅으로 돌아왔습니다. 에이전트의 파일은 그대로 있고, /agent 로 다시 켤 수 있습니다.";
++    agent_unavailable: "The agent isn't available here.", "여기서는 에이전트를 쓸 수 없습니다.";
++    agent_working: "🖥 <b>Working…</b> step {step} · {time}", "🖥 <b>작업 중…</b> {step}단계 · {time}";
++    agent_done: "✅ <b>Done</b> · {steps} steps · {cost}", "✅ <b>완료</b> · {steps}단계 · {cost}";
++    agent_stopped: "⏹ Stopped.", "⏹ 중지했습니다.";
++    agent_step_limit: "⚠️ The agent stopped after {steps} steps, its limit for one task. Send “continue” to let it carry on.", "⚠️ 한 작업의 최대치인 {steps}단계에 도달해 멈췄습니다. 이어서 하려면 “계속”이라고 보내 주세요.";
++    agent_time_limit: "⚠️ The task ran too long and was stopped. Send “continue” to let it carry on.", "⚠️ 작업 시간이 너무 길어져 멈췄습니다. 이어서 하려면 “계속”이라고 보내 주세요.";
++    agent_low_balance: "The agent is paid from your balance only, and it has run out ({balance}). Top up to continue.", "에이전트는 충전한 잔액으로만 쓸 수 있는데, 잔액이 부족합니다({balance}). 충전 후 이어서 하세요.";
++    agent_disk_full: "Your workspace holds {used} MB, more than the {limit} MB allowed, so the agent can't start. Get the files you need with /get, then /reset.", "작업 공간에 {used}MB가 있어 허용치 {limit}MB를 넘었기 때문에 에이전트를 시작할 수 없습니다. 필요한 파일은 /get 으로 받은 뒤 /reset 하세요.";
++    agent_busy: "Every agent computer is busy right now. Please try again in a few minutes.", "지금은 에이전트 컴퓨터가 모두 사용 중입니다. 몇 분 뒤 다시 시도해 주세요.";
++    agent_failed: "The agent ran into a problem and stopped. Please try again.", "에이전트에 문제가 생겨 멈췄습니다. 다시 시도해 주세요.";
++    agent_saved: "📎 Saved as <code>{name}</code> in your workspace. Tell the agent what to do with it.", "📎 작업 공간에 <code>{name}</code>(으)로 저장했습니다. 이 파일로 무엇을 할지 에이전트에게 말해 주세요.";
++    agent_upload_failed: "Couldn't take that file. Files up to {mb} MB can be sent.", "파일을 받지 못했습니다. {mb}MB 이하의 파일만 보낼 수 있습니다.";
++    agent_files_title: "📁 <b>Your files</b> ({count})", "📁 <b>내 파일</b> ({count})";
++    agent_files_empty: "📁 Your workspace is empty.", "📁 작업 공간이 비어 있습니다.";
++    agent_files_more: "…and {more} more", "…외 {more}개";
++    agent_files_hint: "/get &lt;path&gt; sends you a file.", "/get &lt;경로&gt; 로 파일을 받을 수 있습니다.";
++    agent_get_usage: "Usage: /get <path>, for example /get report.pdf", "사용법: /get <경로>  예: /get report.pdf";
++    agent_get_missing: "There's no such file in your workspace.", "작업 공간에 그런 파일이 없습니다.";
++    agent_get_too_big: "That file is larger than {mb} MB, so it can't be sent here. Ask the agent to compress or split it.", "{mb}MB보다 큰 파일이라 여기로 보낼 수 없습니다. 에이전트에게 압축하거나 나눠 달라고 하세요.";
++    agent_reset_confirm: "Delete the agent's computer and <b>every file in it</b>? This can't be undone.", "에이전트의 컴퓨터와 <b>그 안의 모든 파일</b>을 삭제할까요? 되돌릴 수 없습니다.";
++    agent_reset_done: "🗑 Your workspace is empty again.", "🗑 작업 공간을 비웠습니다.";
++    agent_new: "🆕 The agent starts fresh. Your files are kept.", "🆕 에이전트가 새로 시작합니다. 파일은 그대로 있습니다.";
++    agent_empty_reply: "Done.", "완료했습니다.";
+ }
+ 
+ #[cfg(test)]
+diff --git a/src/i18n/ar.rs b/src/i18n/ar.rs
+index 2e57281..e74b166 100644
+--- a/src/i18n/ar.rs
++++ b/src/i18n/ar.rs
+@@ -203,4 +203,40 @@ pub static AR: Text = Text {
+     effort_set: "✅ التفكير: {effort}",
+     unknown_cmd: "لا أعرف هذا الأمر.",
+     help: "<b>الدردشة</b>\nأرسل رسالة فحسب. يمكنك أيضًا إرسال الصور إلى النماذج التي عليها علامة 🖼. لبدء دردشة جديدة أرسل /new\n\n<b>الإعدادات</b>\nيعرض الأمر /menu رصيدك وكل الإعدادات على شكل أزرار: النموذج، ومستوى تفكيره، وتعليماتك الخاصة، واللغة، وغير ذلك.\n\n<b>الاستخدام في برامجك</b>\nأنشئ مفتاحًا بالأمر /apikey ثم اختر أداتك لتحصل على إعدادات جاهزة للصق (Claude Code, Codex, OpenCode, SDK). يعمل مع واجهات API بنمط OpenAI و Anthropic.\nعنوان Base URL: <code>{url}</code>\n\n<b>الرصيد والدفع</b>\nتدفع مقابل كل توكن من رصيد واحد للدردشة و API معًا. يعرض الأمر /usage ما استخدمته، ويشحن الأمر /topup رصيدك.",
++    // ---- the agent ----
++    cmd_agent: "دع الوكيل ينجز العمل على حاسوب بدلًا منك",
++    b_agent: "🖥 الوكيل",
++    w_agent: "الوكيل",
++    b_stop: "⏹ إيقاف",
++    b_files: "📁 الملفات",
++    b_agent_reset: "🗑 إعادة ضبط",
++    b_back_chat: "💬 دردشة عادية",
++    b_reset_yes: "🗑 حذف الكل",
++    agent_intro: "🖥 <b>تم تشغيل وضع الوكيل</b>\n\nتصل رسائلك الآن إلى الوكيل. لديه حاسوب Linux خاص به وينجز مهمتك بنفسه: يكتب الشيفرة ويشغّلها، ويتعامل مع الملفات، ويرسل إليك النتائج.\n\n• يمكنك إرسال ملفات ليعمل عليها.\n• {network}\n• يُدفع من رصيدك: رموز النموذج إضافة إلى {price} لكل دقيقة من تشغيل الأوامر. لا يُحتسب الرصيد التجريبي.\n\n/files ملفاتك · /reset يحذفها · /chat يعود إلى الدردشة العادية",
++    agent_net_none: "حاسوبه غير متصل بالإنترنت.",
++    agent_net_on: "يستطيع حاسوبه استخدام الإنترنت.",
++    agent_off: "💬 عدت إلى الدردشة العادية. ملفات الوكيل محفوظة؛ استخدم /agent للعودة.",
++    agent_unavailable: "الوكيل غير متاح هنا.",
++    agent_working: "🖥 <b>جارٍ العمل…</b> الخطوة {step} · {time}",
++    agent_done: "✅ <b>تم</b> · {steps} خطوات · {cost}",
++    agent_stopped: "⏹ تم الإيقاف.",
++    agent_step_limit: "⚠️ توقف الوكيل بعد {steps} خطوات، وهو الحد الأقصى للمهمة الواحدة. أرسل «تابع» ليكمل.",
++    agent_time_limit: "⚠️ استغرقت المهمة وقتًا طويلًا فتم إيقافها. أرسل «تابع» ليكمل.",
++    agent_low_balance: "يُدفع للوكيل من الرصيد المشحون فقط، وقد نفد ({balance}). اشحن رصيدك للمتابعة.",
++    agent_disk_full: "تحتوي مساحة عملك على {used} ميغابايت، أكثر من الحد المسموح {limit} ميغابايت، لذا لا يمكن للوكيل البدء. احصل على الملفات التي تحتاجها عبر /get ثم استخدم /reset.",
++    agent_busy: "جميع حواسيب الوكلاء مشغولة الآن. يُرجى المحاولة بعد بضع دقائق.",
++    agent_failed: "واجه الوكيل مشكلة وتوقف. يُرجى المحاولة مرة أخرى.",
++    agent_saved: "📎 تم الحفظ باسم <code>{name}</code> في مساحة عملك. أخبر الوكيل بما يفعله به.",
++    agent_upload_failed: "تعذّر استلام الملف. يمكن إرسال ملفات حتى {mb} ميغابايت.",
++    agent_files_title: "📁 <b>ملفاتك</b> ({count})",
++    agent_files_empty: "📁 مساحة عملك فارغة.",
++    agent_files_more: "…و{more} أخرى",
++    agent_files_hint: "يرسل إليك /get &lt;المسار&gt; ملفًا.",
++    agent_get_usage: "الاستخدام: /get <المسار>، مثلًا /get report.pdf",
++    agent_get_missing: "لا يوجد ملف كهذا في مساحة عملك.",
++    agent_get_too_big: "هذا الملف أكبر من {mb} ميغابايت، لذا لا يمكن إرساله هنا. اطلب من الوكيل ضغطه أو تقسيمه.",
++    agent_reset_confirm: "حذف حاسوب الوكيل و<b>كل الملفات فيه</b>؟ لا يمكن التراجع عن ذلك.",
++    agent_reset_done: "🗑 أصبحت مساحة عملك فارغة من جديد.",
++    agent_new: "🆕 يبدأ الوكيل من جديد. ملفاتك محفوظة.",
++    agent_empty_reply: "تم.",
+ };
+diff --git a/src/i18n/de.rs b/src/i18n/de.rs
+index 924cfde..26dc4d7 100644
+--- a/src/i18n/de.rs
++++ b/src/i18n/de.rs
+@@ -203,4 +203,40 @@ pub static DE: Text = Text {
+     effort_set: "✅ Denkaufwand: {effort}.",
+     unknown_cmd: "Diesen Befehl kenne ich nicht.",
+     help: "<b>Chat</b>\nSchick einfach eine Nachricht. An Modelle mit 🖼 kannst du auch Fotos senden. /new startet einen neuen Chat.\n\n<b>Einstellungen</b>\n/menu zeigt dein Guthaben und alle Einstellungen als Buttons: das Modell, den Denkaufwand, deine eigenen Anweisungen, die Sprache und mehr.\n\n<b>In eigenen Programmen nutzen</b>\n/apikey erstellt einen Schlüssel. Wähle danach dein Tool und du bekommst fertige Einstellungen zum Einfügen (Claude Code, Codex, OpenCode, SDKs). Funktioniert mit APIs im OpenAI- und Anthropic-Format.\nBase URL: <code>{url}</code>\n\n<b>Kosten</b>\nDu zahlst pro Token aus einem einzigen Guthaben, für Chat und API gleichermaßen. /usage zeigt deinen Verbrauch, /topup lädt Guthaben auf.",
++    // ---- the agent ----
++    cmd_agent: "Der Agent erledigt Aufgaben an einem Computer",
++    b_agent: "🖥 Agent",
++    w_agent: "Agent",
++    b_stop: "⏹ Stopp",
++    b_files: "📁 Dateien",
++    b_agent_reset: "🗑 Zurücksetzen",
++    b_back_chat: "💬 Normaler Chat",
++    b_reset_yes: "🗑 Alles löschen",
++    agent_intro: "🖥 <b>Agentenmodus ist an</b>\n\nDeine Nachrichten gehen jetzt an den Agenten. Er hat einen eigenen Linux-Computer und erledigt deine Aufgabe selbstständig: Er schreibt und startet Code, bearbeitet Dateien und schickt dir die Ergebnisse.\n\n• Du kannst ihm Dateien zum Bearbeiten schicken.\n• {network}\n• Bezahlt wird vom Guthaben: die Tokens des Modells plus {price} pro Minute laufender Befehle. Testguthaben zählt nicht.\n\n/files deine Dateien · /reset löscht sie · /chat zurück zum normalen Chat",
++    agent_net_none: "Sein Computer hat keinen Internetzugang.",
++    agent_net_on: "Sein Computer kann das Internet nutzen.",
++    agent_off: "💬 Zurück im normalen Chat. Die Dateien des Agenten bleiben erhalten; /agent schaltet zurück.",
++    agent_unavailable: "Der Agent ist hier nicht verfügbar.",
++    agent_working: "🖥 <b>Arbeite…</b> Schritt {step} · {time}",
++    agent_done: "✅ <b>Fertig</b> · {steps} Schritte · {cost}",
++    agent_stopped: "⏹ Gestoppt.",
++    agent_step_limit: "⚠️ Der Agent hat nach {steps} Schritten angehalten, dem Limit für eine Aufgabe. Schreib „weiter“, damit er fortfährt.",
++    agent_time_limit: "⚠️ Die Aufgabe hat zu lange gedauert und wurde gestoppt. Schreib „weiter“, damit er fortfährt.",
++    agent_low_balance: "Der Agent wird nur vom aufgeladenen Guthaben bezahlt, und das ist aufgebraucht ({balance}). Lade auf, um weiterzumachen.",
++    agent_disk_full: "Dein Arbeitsbereich belegt {used} MB, mehr als die erlaubten {limit} MB, daher kann der Agent nicht starten. Hol dir benötigte Dateien mit /get und nutze dann /reset.",
++    agent_busy: "Alle Agenten-Computer sind gerade belegt. Bitte versuch es in ein paar Minuten noch einmal.",
++    agent_failed: "Beim Agenten ist ein Problem aufgetreten und er hat angehalten. Bitte versuch es noch einmal.",
++    agent_saved: "📎 Als <code>{name}</code> in deinem Arbeitsbereich gespeichert. Sag dem Agenten, was er damit tun soll.",
++    agent_upload_failed: "Die Datei konnte nicht angenommen werden. Dateien bis {mb} MB können gesendet werden.",
++    agent_files_title: "📁 <b>Deine Dateien</b> ({count})",
++    agent_files_empty: "📁 Dein Arbeitsbereich ist leer.",
++    agent_files_more: "…und {more} weitere",
++    agent_files_hint: "/get &lt;Pfad&gt; schickt dir eine Datei.",
++    agent_get_usage: "Verwendung: /get <Pfad>, zum Beispiel /get report.pdf",
++    agent_get_missing: "Diese Datei gibt es in deinem Arbeitsbereich nicht.",
++    agent_get_too_big: "Die Datei ist größer als {mb} MB und kann hier nicht gesendet werden. Bitte den Agenten, sie zu komprimieren oder aufzuteilen.",
++    agent_reset_confirm: "Den Computer des Agenten und <b>alle Dateien darauf</b> löschen? Das lässt sich nicht rückgängig machen.",
++    agent_reset_done: "🗑 Dein Arbeitsbereich ist wieder leer.",
++    agent_new: "🆕 Der Agent fängt neu an. Deine Dateien bleiben erhalten.",
++    agent_empty_reply: "Fertig.",
+ };
+diff --git a/src/i18n/es.rs b/src/i18n/es.rs
+index 4378a58..863f279 100644
+--- a/src/i18n/es.rs
++++ b/src/i18n/es.rs
+@@ -203,4 +203,40 @@ pub static ES: Text = Text {
+     effort_set: "✅ Razonamiento: {effort}.",
+     unknown_cmd: "No conozco ese comando.",
+     help: "<b>Chat</b>\nSolo envía un mensaje. También puedes enviar fotos a los modelos marcados con 🖼. /new inicia una conversación nueva.\n\n<b>Ajustes</b>\n/menu muestra tu saldo y todos los ajustes como botones: el modelo, cuánto razona, tus propias instrucciones, el idioma y más.\n\n<b>Úsalo en tus propios programas</b>\n/apikey crea una clave; luego elige tu herramienta y recibirás la configuración lista para pegar (Claude Code, Codex, OpenCode, SDK). Funciona con API tipo OpenAI y Anthropic.\nBase URL: <code>{url}</code>\n\n<b>Dinero</b>\nPagas por token de un único saldo, tanto en el chat como en la API. /usage muestra lo que has gastado y /topup recarga saldo.",
++    // ---- the agent ----
++    cmd_agent: "Deja que el agente trabaje en un ordenador por ti",
++    b_agent: "🖥 Agente",
++    w_agent: "Agente",
++    b_stop: "⏹ Detener",
++    b_files: "📁 Archivos",
++    b_agent_reset: "🗑 Reiniciar",
++    b_back_chat: "💬 Chat normal",
++    b_reset_yes: "🗑 Borrar todo",
++    agent_intro: "🖥 <b>Modo agente activado</b>\n\nAhora tus mensajes van al agente. Tiene su propio ordenador con Linux y hace la tarea por sí mismo: escribe y ejecuta código, maneja archivos y te envía los resultados.\n\n• Puedes enviarle archivos para trabajar.\n• {network}\n• Se paga con tu saldo: los tokens del modelo más {price} por minuto de comandos en ejecución. El crédito de prueba no cuenta.\n\n/files tus archivos · /reset los borra · /chat vuelve al chat normal",
++    agent_net_none: "Su ordenador no tiene acceso a internet.",
++    agent_net_on: "Su ordenador puede usar internet.",
++    agent_off: "💬 De vuelta al chat normal. Los archivos del agente se conservan; /agent para volver.",
++    agent_unavailable: "El agente no está disponible aquí.",
++    agent_working: "🖥 <b>Trabajando…</b> paso {step} · {time}",
++    agent_done: "✅ <b>Listo</b> · {steps} pasos · {cost}",
++    agent_stopped: "⏹ Detenido.",
++    agent_step_limit: "⚠️ El agente se detuvo tras {steps} pasos, su límite por tarea. Envía “continúa” para que siga.",
++    agent_time_limit: "⚠️ La tarea duró demasiado y se detuvo. Envía “continúa” para que siga.",
++    agent_low_balance: "El agente solo se paga con saldo recargado, y se ha agotado ({balance}). Recarga para continuar.",
++    agent_disk_full: "Tu espacio de trabajo ocupa {used} MB, más de los {limit} MB permitidos, así que el agente no puede empezar. Descarga lo que necesites con /get y luego usa /reset.",
++    agent_busy: "Todos los ordenadores de agentes están ocupados. Inténtalo de nuevo en unos minutos.",
++    agent_failed: "El agente tuvo un problema y se detuvo. Inténtalo de nuevo.",
++    agent_saved: "📎 Guardado como <code>{name}</code> en tu espacio de trabajo. Dile al agente qué hacer con él.",
++    agent_upload_failed: "No se pudo recibir el archivo. Se pueden enviar archivos de hasta {mb} MB.",
++    agent_files_title: "📁 <b>Tus archivos</b> ({count})",
++    agent_files_empty: "📁 Tu espacio de trabajo está vacío.",
++    agent_files_more: "…y {more} más",
++    agent_files_hint: "/get &lt;ruta&gt; te envía un archivo.",
++    agent_get_usage: "Uso: /get <ruta>, por ejemplo /get report.pdf",
++    agent_get_missing: "Ese archivo no existe en tu espacio de trabajo.",
++    agent_get_too_big: "El archivo supera {mb} MB, así que no se puede enviar aquí. Pide al agente que lo comprima o lo divida.",
++    agent_reset_confirm: "¿Borrar el ordenador del agente y <b>todos sus archivos</b>? No se puede deshacer.",
++    agent_reset_done: "🗑 Tu espacio de trabajo vuelve a estar vacío.",
++    agent_new: "🆕 El agente empieza de cero. Tus archivos se conservan.",
++    agent_empty_reply: "Listo.",
+ };
+diff --git a/src/i18n/fr.rs b/src/i18n/fr.rs
+index 92d7675..887af22 100644
+--- a/src/i18n/fr.rs
++++ b/src/i18n/fr.rs
+@@ -203,4 +203,40 @@ pub static FR: Text = Text {
+     effort_set: "✅ Réflexion : {effort}.",
+     unknown_cmd: "Je ne connais pas cette commande.",
+     help: "<b>Chat</b>\nEnvoyez simplement un message. Vous pouvez aussi envoyer des photos aux modèles marqués 🖼. /new démarre une nouvelle conversation.\n\n<b>Paramètres</b>\n/menu affiche votre solde et tous les paramètres sous forme de boutons : le modèle, son niveau de réflexion, vos propres instructions, la langue, etc.\n\n<b>Dans vos propres programmes</b>\n/apikey crée une clé ; choisissez ensuite votre outil pour recevoir une configuration prête à coller (Claude Code, Codex, OpenCode, SDK). Compatible avec les API de type OpenAI et Anthropic.\nBase URL : <code>{url}</code>\n\n<b>Tarification</b>\nVous payez au token sur un solde unique, pour le chat comme pour l’API. /usage affiche votre consommation, /topup recharge le solde.",
++    // ---- the agent ----
++    cmd_agent: "Laissez l'agent travailler sur un ordinateur pour vous",
++    b_agent: "🖥 Agent",
++    w_agent: "Agent",
++    b_stop: "⏹ Arrêter",
++    b_files: "📁 Fichiers",
++    b_agent_reset: "🗑 Réinitialiser",
++    b_back_chat: "💬 Chat normal",
++    b_reset_yes: "🗑 Tout supprimer",
++    agent_intro: "🖥 <b>Mode agent activé</b>\n\nVos messages vont maintenant à l'agent. Il dispose de son propre ordinateur Linux et s'occupe de la tâche tout seul : il écrit et exécute du code, traite des fichiers et vous envoie les résultats.\n\n• Vous pouvez lui envoyer des fichiers à traiter.\n• {network}\n• Payé sur votre solde : les tokens du modèle plus {price} par minute de commandes exécutées. Le crédit d'essai ne compte pas.\n\n/files vos fichiers · /reset les supprime · /chat revient au chat normal",
++    agent_net_none: "Son ordinateur n'a pas accès à Internet.",
++    agent_net_on: "Son ordinateur peut utiliser Internet.",
++    agent_off: "💬 Retour au chat normal. Les fichiers de l'agent sont conservés ; /agent pour y revenir.",
++    agent_unavailable: "L'agent n'est pas disponible ici.",
++    agent_working: "🖥 <b>Au travail…</b> étape {step} · {time}",
++    agent_done: "✅ <b>Terminé</b> · {steps} étapes · {cost}",
++    agent_stopped: "⏹ Arrêté.",
++    agent_step_limit: "⚠️ L'agent s'est arrêté après {steps} étapes, sa limite pour une tâche. Envoyez « continue » pour qu'il poursuive.",
++    agent_time_limit: "⚠️ La tâche a duré trop longtemps et a été arrêtée. Envoyez « continue » pour qu'il poursuive.",
++    agent_low_balance: "L'agent se paie uniquement avec le solde rechargé, et il est épuisé ({balance}). Rechargez pour continuer.",
++    agent_disk_full: "Votre espace de travail occupe {used} Mo, plus que les {limit} Mo autorisés : l'agent ne peut pas démarrer. Récupérez les fichiers utiles avec /get, puis /reset.",
++    agent_busy: "Tous les ordinateurs d'agents sont occupés. Réessayez dans quelques minutes.",
++    agent_failed: "L'agent a rencontré un problème et s'est arrêté. Veuillez réessayer.",
++    agent_saved: "📎 Enregistré sous <code>{name}</code> dans votre espace de travail. Dites à l'agent quoi en faire.",
++    agent_upload_failed: "Impossible de recevoir ce fichier. Les fichiers jusqu'à {mb} Mo peuvent être envoyés.",
++    agent_files_title: "📁 <b>Vos fichiers</b> ({count})",
++    agent_files_empty: "📁 Votre espace de travail est vide.",
++    agent_files_more: "…et {more} de plus",
++    agent_files_hint: "/get &lt;chemin&gt; vous envoie un fichier.",
++    agent_get_usage: "Utilisation : /get <chemin>, par exemple /get report.pdf",
++    agent_get_missing: "Ce fichier n'existe pas dans votre espace de travail.",
++    agent_get_too_big: "Ce fichier dépasse {mb} Mo et ne peut pas être envoyé ici. Demandez à l'agent de le compresser ou de le découper.",
++    agent_reset_confirm: "Supprimer l'ordinateur de l'agent et <b>tous ses fichiers</b> ? C'est irréversible.",
++    agent_reset_done: "🗑 Votre espace de travail est de nouveau vide.",
++    agent_new: "🆕 L'agent repart de zéro. Vos fichiers sont conservés.",
++    agent_empty_reply: "Terminé.",
+ };
+diff --git a/src/i18n/id.rs b/src/i18n/id.rs
+index 252f3aa..e8d8974 100644
+--- a/src/i18n/id.rs
++++ b/src/i18n/id.rs
+@@ -203,4 +203,40 @@ pub static ID: Text = Text {
+     effort_set: "✅ Penalaran: {effort}.",
+     unknown_cmd: "Perintah itu tidak dikenal.",
+     help: "<b>Obrolan</b>\nCukup kirim pesan. Anda juga bisa mengirim foto ke model bertanda 🖼. /new memulai obrolan baru.\n\n<b>Pengaturan</b>\n/menu menampilkan saldo dan semua pengaturan sebagai tombol: model, tingkat penalarannya, instruksi Anda sendiri, bahasa, dan lainnya.\n\n<b>Pakai di program Anda sendiri</b>\n/apikey membuat kunci, lalu pilih alat Anda untuk mendapatkan pengaturan siap tempel (Claude Code, Codex, OpenCode, SDK). Mendukung API bergaya OpenAI dan Anthropic.\nBase URL: <code>{url}</code>\n\n<b>Biaya</b>\nAnda membayar per token dari satu saldo, baik untuk obrolan maupun API. /usage menampilkan pemakaian Anda, /topup menambah saldo.",
++    // ---- the agent ----
++    cmd_agent: "Biarkan agen bekerja di komputer untukmu",
++    b_agent: "🖥 Agen",
++    w_agent: "Agen",
++    b_stop: "⏹ Berhenti",
++    b_files: "📁 File",
++    b_agent_reset: "🗑 Reset",
++    b_back_chat: "💬 Chat biasa",
++    b_reset_yes: "🗑 Hapus semua",
++    agent_intro: "🖥 <b>Mode agen aktif</b>\n\nPesanmu sekarang dikirim ke agen. Agen punya komputer Linux sendiri dan mengerjakan tugasmu sendiri: menulis dan menjalankan kode, mengolah file, lalu mengirim hasilnya.\n\n• Kamu bisa mengirim file untuk dikerjakan.\n• {network}\n• Dibayar dari saldo: token model ditambah {price} per menit menjalankan perintah. Kredit uji coba tidak berlaku.\n\n/files daftar file · /reset menghapusnya · /chat kembali ke chat biasa",
++    agent_net_none: "Komputernya tidak punya akses internet.",
++    agent_net_on: "Komputernya bisa memakai internet.",
++    agent_off: "💬 Kembali ke chat biasa. File agen tetap disimpan; /agent untuk kembali.",
++    agent_unavailable: "Agen tidak tersedia di sini.",
++    agent_working: "🖥 <b>Sedang bekerja…</b> langkah {step} · {time}",
++    agent_done: "✅ <b>Selesai</b> · {steps} langkah · {cost}",
++    agent_stopped: "⏹ Dihentikan.",
++    agent_step_limit: "⚠️ Agen berhenti setelah {steps} langkah, batas untuk satu tugas. Kirim “lanjut” agar ia meneruskan.",
++    agent_time_limit: "⚠️ Tugas berjalan terlalu lama dan dihentikan. Kirim “lanjut” agar ia meneruskan.",
++    agent_low_balance: "Agen hanya dibayar dari saldo isi ulang, dan saldonya habis ({balance}). Isi ulang untuk melanjutkan.",
++    agent_disk_full: "Ruang kerjamu berisi {used} MB, melebihi batas {limit} MB, jadi agen tidak bisa mulai. Ambil file yang perlu dengan /get, lalu /reset.",
++    agent_busy: "Semua komputer agen sedang dipakai. Coba lagi beberapa menit lagi.",
++    agent_failed: "Agen mengalami masalah dan berhenti. Silakan coba lagi.",
++    agent_saved: "📎 Disimpan sebagai <code>{name}</code> di ruang kerjamu. Beri tahu agen apa yang harus dilakukan dengannya.",
++    agent_upload_failed: "File tidak bisa diterima. File hingga {mb} MB bisa dikirim.",
++    agent_files_title: "📁 <b>File kamu</b> ({count})",
++    agent_files_empty: "📁 Ruang kerjamu kosong.",
++    agent_files_more: "…dan {more} lainnya",
++    agent_files_hint: "/get &lt;path&gt; mengirimkan file kepadamu.",
++    agent_get_usage: "Cara pakai: /get <path>, misalnya /get report.pdf",
++    agent_get_missing: "File itu tidak ada di ruang kerjamu.",
++    agent_get_too_big: "File itu lebih dari {mb} MB, jadi tidak bisa dikirim di sini. Minta agen untuk mengompres atau memecahnya.",
++    agent_reset_confirm: "Hapus komputer agen dan <b>semua file di dalamnya</b>? Ini tidak bisa dibatalkan.",
++    agent_reset_done: "🗑 Ruang kerjamu kosong lagi.",
++    agent_new: "🆕 Agen mulai dari awal. File kamu tetap disimpan.",
++    agent_empty_reply: "Selesai.",
+ };
+diff --git a/src/i18n/ja.rs b/src/i18n/ja.rs
+index f79d715..f916e58 100644
+--- a/src/i18n/ja.rs
++++ b/src/i18n/ja.rs
+@@ -203,4 +203,40 @@ pub static JA: Text = Text {
+     effort_set: "✅ 思考レベル: {effort}",
+     unknown_cmd: "不明なコマンドです。",
+     help: "<b>チャット</b>\nメッセージを送るだけです。🖼 の付いたモデルには写真も送れます。/new で新しい会話を始めます。\n\n<b>設定</b>\n/menu で残高とすべての設定をボタンで確認できます。モデル、思考レベル、カスタム指示、言語などを変更できます。\n\n<b>自分のプログラムで使う</b>\n/apikey でキーを作成し、ツールを選ぶと、貼り付けるだけの設定を受け取れます(Claude Code、Codex、OpenCode、SDK)。OpenAI形式とAnthropic形式のAPIに対応しています。\nBase URL: <code>{url}</code>\n\n<b>料金</b>\nチャットもAPIも、1つの残高からトークン単位で支払います。/usage で使用量を確認し、/topup でチャージできます。",
++    // ---- the agent ----
++    cmd_agent: "エージェントがコンピューターで作業します",
++    b_agent: "🖥 エージェント",
++    w_agent: "エージェント",
++    b_stop: "⏹ 停止",
++    b_files: "📁 ファイル",
++    b_agent_reset: "🗑 リセット",
++    b_back_chat: "💬 通常チャット",
++    b_reset_yes: "🗑 すべて削除",
++    agent_intro: "🖥 <b>エージェントモードをオンにしました</b>\n\nメッセージはエージェントに届きます。エージェントは専用のLinuxコンピューターで、頼まれた作業を自分で進めます。コードを書いて実行し、ファイルを扱い、結果を送ります。\n\n• 作業してほしいファイルも送れます。\n• {network}\n• 残高から支払います: モデルのトークン料金に加え、コマンド実行1分ごとに {price}。お試しクレジットは使えません。\n\n/files ファイル一覧 · /reset ファイル削除 · /chat 通常チャットへ",
++    agent_net_none: "このコンピューターはインターネットに接続できません。",
++    agent_net_on: "このコンピューターはインターネットを使えます。",
++    agent_off: "💬 通常チャットに戻りました。エージェントのファイルは残っています。/agent で戻れます。",
++    agent_unavailable: "ここではエージェントを使えません。",
++    agent_working: "🖥 <b>作業中…</b> ステップ {step} · {time}",
++    agent_done: "✅ <b>完了</b> · {steps} ステップ · {cost}",
++    agent_stopped: "⏹ 停止しました。",
++    agent_step_limit: "⚠️ 1つの作業の上限である {steps} ステップに達したため停止しました。続けるには「続けて」と送ってください。",
++    agent_time_limit: "⚠️ 作業時間が長すぎたため停止しました。続けるには「続けて」と送ってください。",
++    agent_low_balance: "エージェントはチャージした残高でのみ使えますが、残高が不足しています ({balance})。チャージして続けてください。",
++    agent_disk_full: "作業スペースが {used} MB あり、上限の {limit} MB を超えているためエージェントを開始できません。必要なファイルを /get で受け取ってから /reset してください。",
++    agent_busy: "現在、エージェントのコンピューターはすべて使用中です。数分後にもう一度お試しください。",
++    agent_failed: "エージェントで問題が発生し停止しました。もう一度お試しください。",
++    agent_saved: "📎 作業スペースに <code>{name}</code> として保存しました。このファイルで何をするかエージェントに伝えてください。",
++    agent_upload_failed: "ファイルを受け取れませんでした。送れるのは {mb} MB までです。",
++    agent_files_title: "📁 <b>ファイル</b> ({count})",
++    agent_files_empty: "📁 作業スペースは空です。",
++    agent_files_more: "…ほか {more} 件",
++    agent_files_hint: "/get &lt;パス&gt; でファイルを受け取れます。",
++    agent_get_usage: "使い方: /get <パス> 例: /get report.pdf",
++    agent_get_missing: "作業スペースにそのファイルはありません。",
++    agent_get_too_big: "{mb} MB を超えるファイルはここに送れません。圧縮か分割をエージェントに頼んでください。",
++    agent_reset_confirm: "エージェントのコンピューターと<b>中のすべてのファイル</b>を削除しますか?元に戻せません。",
++    agent_reset_done: "🗑 作業スペースを空にしました。",
++    agent_new: "🆕 エージェントを新しく始めます。ファイルは残っています。",
++    agent_empty_reply: "完了しました。",
+ };
+diff --git a/src/i18n/pt.rs b/src/i18n/pt.rs
+index 4dd7cbc..22378d0 100644
+--- a/src/i18n/pt.rs
++++ b/src/i18n/pt.rs
+@@ -203,4 +203,40 @@ pub static PT: Text = Text {
+     effort_set: "✅ Raciocínio: {effort}.",
+     unknown_cmd: "Não conheço esse comando.",
+     help: "<b>Chat</b>\nÉ só enviar uma mensagem. Você também pode enviar fotos para os modelos marcados com 🖼. /new inicia uma nova conversa.\n\n<b>Configurações</b>\n/menu mostra seu saldo e todas as configurações em botões: o modelo, o quanto ele raciocina, suas instruções, o idioma e mais.\n\n<b>Use nos seus programas</b>\n/apikey cria uma chave; depois escolha sua ferramenta para receber as configurações prontas para colar (Claude Code, Codex, OpenCode, SDKs). Funciona com APIs no padrão OpenAI e Anthropic.\nBase URL: <code>{url}</code>\n\n<b>Pagamento</b>\nVocê paga por token de um único saldo, tanto no chat quanto na API. /usage mostra o que você usou e /topup adiciona saldo.",
++    // ---- the agent ----
++    cmd_agent: "Deixe o agente trabalhar num computador por você",
++    b_agent: "🖥 Agente",
++    w_agent: "Agente",
++    b_stop: "⏹ Parar",
++    b_files: "📁 Arquivos",
++    b_agent_reset: "🗑 Redefinir",
++    b_back_chat: "💬 Chat normal",
++    b_reset_yes: "🗑 Apagar tudo",
++    agent_intro: "🖥 <b>Modo agente ativado</b>\n\nAgora suas mensagens vão para o agente. Ele tem um computador Linux próprio e faz a tarefa sozinho: escreve e executa código, lida com arquivos e envia os resultados.\n\n• Você pode enviar arquivos para ele trabalhar.\n• {network}\n• Pago com seu saldo: os tokens do modelo mais {price} por minuto de comandos em execução. O crédito de teste não conta.\n\n/files seus arquivos · /reset apaga tudo · /chat volta ao chat normal",
++    agent_net_none: "O computador dele não tem acesso à internet.",
++    agent_net_on: "O computador dele pode usar a internet.",
++    agent_off: "💬 De volta ao chat normal. Os arquivos do agente foram mantidos; /agent para voltar.",
++    agent_unavailable: "O agente não está disponível aqui.",
++    agent_working: "🖥 <b>Trabalhando…</b> etapa {step} · {time}",
++    agent_done: "✅ <b>Pronto</b> · {steps} etapas · {cost}",
++    agent_stopped: "⏹ Parado.",
++    agent_step_limit: "⚠️ O agente parou após {steps} etapas, o limite por tarefa. Envie “continue” para ele seguir.",
++    agent_time_limit: "⚠️ A tarefa demorou demais e foi interrompida. Envie “continue” para ele seguir.",
++    agent_low_balance: "O agente só é pago com saldo recarregado, e ele acabou ({balance}). Recarregue para continuar.",
++    agent_disk_full: "Seu espaço de trabalho tem {used} MB, mais que os {limit} MB permitidos, então o agente não pode começar. Baixe o que precisar com /get e depois use /reset.",
++    agent_busy: "Todos os computadores de agentes estão ocupados. Tente de novo em alguns minutos.",
++    agent_failed: "O agente teve um problema e parou. Tente novamente.",
++    agent_saved: "📎 Salvo como <code>{name}</code> no seu espaço de trabalho. Diga ao agente o que fazer com ele.",
++    agent_upload_failed: "Não foi possível receber o arquivo. É possível enviar arquivos de até {mb} MB.",
++    agent_files_title: "📁 <b>Seus arquivos</b> ({count})",
++    agent_files_empty: "📁 Seu espaço de trabalho está vazio.",
++    agent_files_more: "…e mais {more}",
++    agent_files_hint: "/get &lt;caminho&gt; envia um arquivo para você.",
++    agent_get_usage: "Uso: /get <caminho>, por exemplo /get report.pdf",
++    agent_get_missing: "Esse arquivo não existe no seu espaço de trabalho.",
++    agent_get_too_big: "O arquivo passa de {mb} MB, então não pode ser enviado aqui. Peça ao agente para compactá-lo ou dividi-lo.",
++    agent_reset_confirm: "Apagar o computador do agente e <b>todos os arquivos nele</b>? Não dá para desfazer.",
++    agent_reset_done: "🗑 Seu espaço de trabalho está vazio de novo.",
++    agent_new: "🆕 O agente recomeça do zero. Seus arquivos foram mantidos.",
++    agent_empty_reply: "Pronto.",
+ };
+diff --git a/src/i18n/ru.rs b/src/i18n/ru.rs
+index d868f17..5fb130b 100644
+--- a/src/i18n/ru.rs
++++ b/src/i18n/ru.rs
+@@ -203,4 +203,40 @@ pub static RU: Text = Text {
+     effort_set: "✅ Уровень размышлений: {effort}.",
+     unknown_cmd: "Неизвестная команда.",
+     help: "<b>Чат</b>\nПросто отправьте сообщение. Моделям с отметкой 🖼 можно отправлять и фото. /new начинает новый чат.\n\n<b>Настройки</b>\n/menu показывает баланс и все настройки в виде кнопок: модель, уровень размышлений, ваши инструкции, язык и другое.\n\n<b>Использование в своих программах</b>\n/apikey создаёт ключ; затем выберите инструмент и получите готовые настройки (Claude Code, Codex, OpenCode, SDK). Поддерживаются API в формате OpenAI и Anthropic.\nBase URL: <code>{url}</code>\n\n<b>Оплата</b>\nВы платите за токены с единого баланса — и за чат, и за API. /usage показывает расход, /topup пополняет баланс.",
++    // ---- the agent ----
++    cmd_agent: "Агент сам выполнит задачу на компьютере",
++    b_agent: "🖥 Агент",
++    w_agent: "Агент",
++    b_stop: "⏹ Стоп",
++    b_files: "📁 Файлы",
++    b_agent_reset: "🗑 Сброс",
++    b_back_chat: "💬 Обычный чат",
++    b_reset_yes: "🗑 Удалить всё",
++    agent_intro: "🖥 <b>Режим агента включён</b>\n\nТеперь ваши сообщения получает агент. У него свой компьютер с Linux, и он сам выполняет задачу: пишет и запускает код, работает с файлами и присылает результат.\n\n• Можно прислать ему файлы для работы.\n• {network}\n• Оплата с баланса: токены модели плюс {price} за минуту выполнения команд. Пробный кредит не используется.\n\n/files — ваши файлы · /reset — удалить их · /chat — обычный чат",
++    agent_net_none: "Его компьютер не подключён к интернету.",
++    agent_net_on: "Его компьютер может пользоваться интернетом.",
++    agent_off: "💬 Вы снова в обычном чате. Файлы агента сохранены; /agent — вернуться к нему.",
++    agent_unavailable: "Агент здесь недоступен.",
++    agent_working: "🖥 <b>Работаю…</b> шаг {step} · {time}",
++    agent_done: "✅ <b>Готово</b> · шагов: {steps} · {cost}",
++    agent_stopped: "⏹ Остановлено.",
++    agent_step_limit: "⚠️ Агент остановился после {steps} шагов — это предел для одной задачи. Напишите «продолжай», чтобы он продолжил.",
++    agent_time_limit: "⚠️ Задача выполнялась слишком долго и была остановлена. Напишите «продолжай», чтобы он продолжил.",
++    agent_low_balance: "Агент оплачивается только с пополненного баланса, а он закончился ({balance}). Пополните баланс, чтобы продолжить.",
++    agent_disk_full: "В рабочей папке {used} МБ — больше допустимых {limit} МБ, поэтому агент не может начать. Заберите нужные файлы через /get, затем /reset.",
++    agent_busy: "Сейчас все компьютеры агентов заняты. Попробуйте через несколько минут.",
++    agent_failed: "У агента возникла проблема, и он остановился. Попробуйте ещё раз.",
++    agent_saved: "📎 Сохранено в рабочей папке как <code>{name}</code>. Скажите агенту, что с ним сделать.",
++    agent_upload_failed: "Не удалось принять файл. Можно отправлять файлы до {mb} МБ.",
++    agent_files_title: "📁 <b>Ваши файлы</b> ({count})",
++    agent_files_empty: "📁 Рабочая папка пуста.",
++    agent_files_more: "…и ещё {more}",
++    agent_files_hint: "/get &lt;путь&gt; пришлёт вам файл.",
++    agent_get_usage: "Использование: /get <путь>, например /get report.pdf",
++    agent_get_missing: "Такого файла в рабочей папке нет.",
++    agent_get_too_big: "Файл больше {mb} МБ, поэтому его нельзя отправить сюда. Попросите агента сжать или разделить его.",
++    agent_reset_confirm: "Удалить компьютер агента и <b>все файлы на нём</b>? Это нельзя отменить.",
++    agent_reset_done: "🗑 Рабочая папка снова пуста.",
++    agent_new: "🆕 Агент начинает заново. Файлы сохранены.",
++    agent_empty_reply: "Готово.",
+ };
+diff --git a/src/i18n/zh.rs b/src/i18n/zh.rs
+index 8896013..f7951d6 100644
+--- a/src/i18n/zh.rs
++++ b/src/i18n/zh.rs
+@@ -203,4 +203,40 @@ pub static ZH: Text = Text {
+     effort_set: "✅ 思考强度：{effort}。",
+     unknown_cmd: "无法识别该命令。",
+     help: "<b>聊天</b>\n直接发送消息即可。带 🖼 标记的模型还可以接收图片。/new 开始新对话。\n\n<b>设置</b>\n/menu 以按钮形式显示余额和所有设置：模型、思考强度、你的指令、语言等。\n\n<b>在自己的程序中使用</b>\n/apikey 创建密钥，然后选择工具，即可获得可直接粘贴的配置（Claude Code、Codex、OpenCode、SDK）。兼容 OpenAI 和 Anthropic 格式的 API。\nBase URL：<code>{url}</code>\n\n<b>费用</b>\n聊天和 API 共用一个余额，按 Token 计费。/usage 查看用量，/topup 充值。",
++    // ---- the agent ----
++    cmd_agent: "让智能体在电脑上替你干活",
++    b_agent: "🖥 智能体",
++    w_agent: "智能体",
++    b_stop: "⏹ 停止",
++    b_files: "📁 文件",
++    b_agent_reset: "🗑 重置",
++    b_back_chat: "💬 普通聊天",
++    b_reset_yes: "🗑 全部删除",
++    agent_intro: "🖥 <b>已开启智能体模式</b>\n\n你的消息现在会发给智能体。它有一台自己的 Linux 电脑,会自己完成你交代的任务:编写并运行代码、处理文件,再把结果发给你。\n\n• 可以把需要处理的文件发给它。\n• {network}\n• 从余额扣费:模型的 token 费用,外加运行命令每分钟 {price}。试用额度不能使用。\n\n/files 文件列表 · /reset 删除文件 · /chat 回到普通聊天",
++    agent_net_none: "它的电脑无法访问互联网。",
++    agent_net_on: "它的电脑可以访问互联网。",
++    agent_off: "💬 已回到普通聊天。智能体的文件会保留,发送 /agent 可切换回去。",
++    agent_unavailable: "这里无法使用智能体。",
++    agent_working: "🖥 <b>工作中…</b> 第 {step} 步 · {time}",
++    agent_done: "✅ <b>完成</b> · {steps} 步 · {cost}",
++    agent_stopped: "⏹ 已停止。",
++    agent_step_limit: "⚠️ 已达到单个任务 {steps} 步的上限,智能体已停止。发送“继续”可让它接着做。",
++    agent_time_limit: "⚠️ 任务运行时间过长,已停止。发送“继续”可让它接着做。",
++    agent_low_balance: "智能体只能使用充值余额,而余额已不足({balance})。充值后即可继续。",
++    agent_disk_full: "你的工作区有 {used} MB,超过了 {limit} MB 的上限,智能体无法启动。请先用 /get 取回需要的文件,然后 /reset。",
++    agent_busy: "所有智能体电脑都在使用中,请过几分钟再试。",
++    agent_failed: "智能体遇到问题已停止,请重试。",
++    agent_saved: "📎 已保存到工作区,文件名 <code>{name}</code>。告诉智能体要怎么处理它。",
++    agent_upload_failed: "无法接收该文件。只能发送 {mb} MB 以内的文件。",
++    agent_files_title: "📁 <b>你的文件</b>({count})",
++    agent_files_empty: "📁 工作区是空的。",
++    agent_files_more: "…还有 {more} 个",
++    agent_files_hint: "/get &lt;路径&gt; 可把文件发给你。",
++    agent_get_usage: "用法:/get <路径>,例如 /get report.pdf",
++    agent_get_missing: "工作区里没有这个文件。",
++    agent_get_too_big: "该文件超过 {mb} MB,无法在这里发送。请让智能体压缩或拆分。",
++    agent_reset_confirm: "要删除智能体的电脑以及<b>其中的所有文件</b>吗?此操作无法撤销。",
++    agent_reset_done: "🗑 工作区已清空。",
++    agent_new: "🆕 智能体重新开始,文件会保留。",
++    agent_empty_reply: "已完成。",
+ };
+diff --git a/src/main.rs b/src/main.rs
+index 639fab2..9ac7dd9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,4 @@
++mod agent;
+ mod api;
+ mod billing;
+ mod check;
+@@ -8,6 +9,7 @@ mod db;
+ mod flat;
+ mod i18n;
+ mod md;
++mod sandbox;
+ mod setup;
+ mod tg;
+ mod ui;
+@@ -72,6 +74,38 @@ async fn main() -> Result<()> {
+         });
+     }
+ 
++    // The agent's sandboxes, when it is switched on and Docker is ready for it.
++    let sandboxes = match &cfg.agent {
++        None => None,
++        Some(agent) => {
++            let sandboxes = sandbox::Sandboxes::new(agent.sandbox.clone());
++            match sandboxes.check().await {
++                Ok(()) => {
++                    // Sandboxes left running by an earlier run would never be stopped otherwise.
++                    if let Err(e) = sandboxes.stop_all().await {
++                        tracing::warn!("stopping old sandboxes failed: {e:#}");
++                    }
++                    let idle = sandboxes.clone();
++                    tokio::spawn(async move {
++                        loop {
++                            tokio::time::sleep(Duration::from_secs(60)).await;
++                            idle.stop_idle().await;
++                        }
++                    });
++                    tracing::info!(image = agent.sandbox.image, internet = agent.sandbox.internet, "agent is on");
++                    Some(sandboxes)
++                }
++                Err(e) => {
++                    tracing::error!("AGENT is on, but the agent can't run, so it is off for now: {e:#}");
++                    None
++                }
++            }
++        }
++    };
++    if sandboxes.is_none() {
++        cfg.agent = None;
++    }
++
+     // Each token's bot names itself after its handle. They all share one set of users,
+     // balances and API keys.
+     let mut bots: Vec<(tg::Tg, tg::Me)> = Vec::new();
+@@ -102,7 +136,7 @@ async fn main() -> Result<()> {
+         .map(|(tg, me)| {
+             let mut bot_cfg = cfg.clone();
+             bot_cfg.brand = config::brand_from_username(&me.username);
+-            Arc::new(bot::BotApp::new(tg, me, db.clone(), bot_cfg, upstreams.clone(), logins.clone()))
++            Arc::new(bot::BotApp::new(tg, me, db.clone(), bot_cfg, upstreams.clone(), logins.clone(), sandboxes.clone()))
+         })
+         .collect();
+     let api_state = Arc::new(api::ApiState { db, cfg: cfg.clone(), upstreams, bot_username, logins });
+diff --git a/src/sandbox.rs b/src/sandbox.rs
+new file mode 100644
+index 0000000..2ed6d62
+--- /dev/null
++++ b/src/sandbox.rs
+@@ -0,0 +1,438 @@
++//! Private Linux machines for the agent: one Docker container per user, with the
++//! user's files on a volume of its own.
++//!
++//! A container is made on first use and stopped when idle; the volume stays until
++//! the user resets it. Everything a model runs happens in there, never on the host:
++//! no capabilities, no new privileges, a read-only system, an unprivileged user,
++//! caps on CPU, memory, processes and file size, and by default no network at all.
++//! The agent's API calls are made by the gateway, so the sandbox holds no key.
++
++use anyhow::{Context, Result, anyhow, bail};
++use std::{
++    collections::HashMap,
++    process::Stdio,
++    sync::{Arc, Mutex},
++    time::{Duration, Instant},
++};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    process::Command,
++};
++
++/// Marks the containers this gateway made, so they can be found again after a restart.
++const LABEL: &str = "monad.agent";
++/// Where the user's files live inside the sandbox.
++pub const WORKDIR: &str = "/workspace";
++/// Output kept from one command. The model sees less (see `agent::clip`); this only
++/// bounds memory when a command prints without end.
++const MAX_CAPTURE: usize = 4 * 1024 * 1024;
++
++#[derive(Clone, Debug)]
++pub struct SandboxConfig {
++    /// The image the sandboxes run (built from `deploy/agent/Dockerfile`).
++    pub image: String,
++    /// A container runtime other than Docker's default, such as gVisor's `runsc`.
++    pub runtime: Option<String>,
++    /// Whether the sandbox can reach the internet. Without it there is no network at all.
++    pub internet: bool,
++    pub cpus: f64,
++    pub memory_mb: u64,
++    pub pids: u64,
++    /// The most the workspace may hold. Also the largest single file.
++    pub disk_mb: u64,
++    /// The longest one command may run.
++    pub cmd_timeout: Duration,
++    /// Sandboxes running at once, across all users.
++    pub max_running: usize,
++    /// A sandbox unused this long is stopped (its files stay).
++    pub idle_stop: Duration,
++}
++
++/// What one command did.
++#[derive(Debug)]
++pub struct Exec {
++    /// None when it was killed (timed out or stopped).
++    pub code: Option<i32>,
++    /// Standard output and error, interleaved as written.
++    pub output: String,
++    pub timed_out: bool,
++    pub elapsed: Duration,
++}
++
++#[derive(Debug, PartialEq)]
++pub enum FileError {
++    Missing,
++    TooBig(u64),
++}
++
++impl std::fmt::Display for FileError {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self {
++            FileError::Missing => write!(f, "no such file"),
++            FileError::TooBig(n) => write!(f, "file too large ({n} bytes)"),
++        }
++    }
++}
++
++impl std::error::Error for FileError {}
++
++/// The sandbox couldn't start because the most allowed are already running.
++#[derive(Debug)]
++pub struct Full;
++
++impl std::fmt::Display for Full {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "every sandbox slot is in use")
++    }
++}
++
++impl std::error::Error for Full {}
++
++#[derive(Clone)]
++pub struct Sandboxes {
++    pub cfg: SandboxConfig,
++    /// When each user's sandbox was last used, for stopping idle ones.
++    used: Arc<Mutex<HashMap<i64, Instant>>>,
++    /// Makes starting a sandbox one at a time, so the count of running ones holds.
++    starting: Arc<tokio::sync::Mutex<()>>,
++}
++
++pub fn container_name(tg_id: i64) -> String {
++    format!("monad-agent-{tg_id}")
++}
++
++pub fn volume_name(tg_id: i64) -> String {
++    format!("monad-ws-{tg_id}")
++}
++
++/// The `docker run` arguments for a user's sandbox.
++pub fn run_args(cfg: &SandboxConfig, tg_id: i64) -> Vec<String> {
++    let mut a: Vec<String> = vec!["run".into(), "-d".into(), "--init".into()];
++    let mut push = |items: &[&str]| a.extend(items.iter().map(|s| s.to_string()));
++    push(&["--name", &container_name(tg_id), "--label", &format!("{LABEL}={tg_id}"), "--hostname", "sandbox"]);
++    push(&["--network", if cfg.internet { "bridge" } else { "none" }]);
++    if let Some(rt) = &cfg.runtime {
++        push(&["--runtime", rt]);
++    }
++    let memory = format!("{}m", cfg.memory_mb);
++    push(&["--memory", &memory, "--memory-swap", &memory]);
++    push(&["--cpus", &format!("{}", cfg.cpus), "--pids-limit", &cfg.pids.to_string()]);
++    push(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]);
++    // The system is read-only; the user's files and scratch space are not.
++    push(&["--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,size=512m"]);
++    push(&["--ulimit", &format!("fsize={}", cfg.disk_mb * 1024 * 1024), "--ulimit", "nofile=4096:4096"]);
++    push(&["--user", "1000:1000", "-w", WORKDIR, "-v", &format!("{}:{WORKDIR}", volume_name(tg_id))]);
++    push(&[&cfg.image, "sh", "-c", "mkdir -p \"$HOME\" && exec sleep infinity"]);
++    a
++}
++
++/// Reads `r` to its end, keeping the first `cap` bytes. The rest is read and dropped,
++/// so a command that prints without end isn't blocked on a full pipe.
++async fn read_capped(r: &mut (impl AsyncReadExt + Unpin), cap: usize) -> std::io::Result<Vec<u8>> {
++    let mut kept = Vec::new();
++    let mut buf = [0u8; 16 * 1024];
++    loop {
++        let n = r.read(&mut buf).await?;
++        if n == 0 {
++            return Ok(kept);
++        }
++        let room = cap.saturating_sub(kept.len());
++        kept.extend_from_slice(&buf[..n.min(room)]);
++    }
++}
++
++impl Sandboxes {
++    pub fn new(cfg: SandboxConfig) -> Self {
++        Self { cfg, used: Default::default(), starting: Default::default() }
++    }
++
++    /// Runs `docker` with `args`, feeding it `stdin`. Returns the exit code and output.
++    async fn docker(&self, args: &[String], stdin: Option<&[u8]>, timeout: Duration) -> Result<(i32, Vec<u8>, String)> {
++        let mut child = Command::new("docker")
++            .args(args)
++            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
++            .stdout(Stdio::piped())
++            .stderr(Stdio::piped())
++            .kill_on_drop(true)
++            .spawn()
++            .context("could not run docker")?;
++        if let (Some(data), Some(mut pipe)) = (stdin, child.stdin.take()) {
++            pipe.write_all(data).await?;
++            drop(pipe);
++        }
++        let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
++        let work = async {
++            let (o, e) = tokio::join!(read_capped(&mut out, MAX_CAPTURE), read_capped(&mut err, 64 * 1024));
++            let (o, e) = (o?, e?);
++            let status = child.wait().await?;
++            anyhow::Ok((status.code().unwrap_or(-1), o, String::from_utf8_lossy(&e).into_owned()))
++        };
++        tokio::time::timeout(timeout, work).await.map_err(|_| anyhow!("docker {} timed out", args[0]))?
++    }
++
++    async fn docker_ok(&self, args: &[String]) -> Result<String> {
++        let (code, out, err) = self.docker(args, None, Duration::from_secs(120)).await?;
++        if code != 0 {
++            bail!("docker {} failed: {}", args[0], err.trim());
++        }
++        Ok(String::from_utf8_lossy(&out).trim().to_string())
++    }
++
++    fn strings(items: &[&str]) -> Vec<String> {
++        items.iter().map(|s| s.to_string()).collect()
++    }
++
++    /// Checks at start-up that Docker answers and the image is there.
++    pub async fn check(&self) -> Result<()> {
++        self.docker_ok(&Self::strings(&["image", "inspect", "--format", "{{.Id}}", &self.cfg.image]))
++            .await
++            .with_context(|| {
++                format!("the agent image {} is missing; build it from deploy/agent/Dockerfile", self.cfg.image)
++            })?;
++        Ok(())
++    }
++
++    /// Stops every sandbox left running, e.g. by an earlier run of the gateway.
++    pub async fn stop_all(&self) -> Result<()> {
++        let ids = self.docker_ok(&Self::strings(&["ps", "-q", "--filter", &format!("label={LABEL}")])).await?;
++        for id in ids.split_whitespace() {
++            let _ = self.docker_ok(&Self::strings(&["stop", "-t", "2", id])).await;
++        }
++        Ok(())
++    }
++
++    /// Stops the sandboxes nobody has used for a while. Call now and then.
++    pub async fn stop_idle(&self) {
++        let idle: Vec<i64> = {
++            let mut used = self.used.lock().unwrap();
++            let idle: Vec<i64> =
++                used.iter().filter(|(_, at)| at.elapsed() >= self.cfg.idle_stop).map(|(id, _)| *id).collect();
++            for id in &idle {
++                used.remove(id);
++            }
++            idle
++        };
++        for id in idle {
++            if let Err(e) = self.docker_ok(&Self::strings(&["stop", "-t", "2", &container_name(id)])).await {
++                tracing::warn!(tg_id = id, "stopping an idle sandbox failed: {e:#}");
++            }
++        }
++    }
++
++    fn touch(&self, tg_id: i64) {
++        self.used.lock().unwrap().insert(tg_id, Instant::now());
++    }
++
++    /// Makes sure the user's sandbox is running, creating or starting it as needed.
++    pub async fn ensure(&self, tg_id: i64) -> Result<()> {
++        self.touch(tg_id);
++        let name = container_name(tg_id);
++        let state = self
++            .docker(&Self::strings(&["inspect", "-f", "{{.State.Running}}", &name]), None, Duration::from_secs(30))
++            .await?;
++        if state.0 == 0 && String::from_utf8_lossy(&state.1).trim() == "true" {
++            return Ok(());
++        }
++        let _one_at_a_time = self.starting.lock().await;
++        let running = self.docker_ok(&Self::strings(&["ps", "-q", "--filter", &format!("label={LABEL}")])).await?;
++        if running.split_whitespace().count() >= self.cfg.max_running {
++            return Err(Full.into());
++        }
++        if state.0 == 0 {
++            self.docker_ok(&Self::strings(&["start", &name])).await?;
++        } else {
++            self.docker_ok(&run_args(&self.cfg, tg_id)).await?;
++            tracing::info!(tg_id, "sandbox created");
++        }
++        Ok(())
++    }
++
++    /// Runs a shell command in the user's sandbox, in the workspace. Notifying `stop`
++    /// ends it early (and everything else running in the sandbox with it).
++    pub async fn exec(&self, tg_id: i64, command: &str, timeout: Duration, stop: &tokio::sync::Notify) -> Result<Exec> {
++        self.touch(tg_id);
++        let secs = timeout.as_secs().max(1).to_string();
++        // `timeout` inside the sandbox, because killing `docker exec` leaves the command running.
++        let args = Self::strings(&[
++            "exec",
++            &container_name(tg_id),
++            "timeout",
++            "-k",
++            "5",
++            &secs,
++            "bash",
++            "-c",
++            &format!("exec 2>&1\numask 022\n{command}"),
++        ]);
++        let started = Instant::now();
++        let run = self.docker(&args, None, timeout + Duration::from_secs(20));
++        tokio::pin!(run);
++        let result = tokio::select! {
++            r = &mut run => r,
++            _ = stop.notified() => {
++                self.kill_all(tg_id).await;
++                return Ok(Exec { code: None, output: String::new(), timed_out: false, elapsed: started.elapsed() });
++            }
++        };
++        self.touch(tg_id);
++        let elapsed = started.elapsed();
++        let (code, out, err) = match result {
++            Ok(r) => r,
++            Err(_) => {
++                self.kill_all(tg_id).await;
++                return Ok(Exec { code: None, output: String::new(), timed_out: true, elapsed });
++            }
++        };
++        let mut output = String::from_utf8_lossy(&out).into_owned();
++        // Docker's own complaints (the sandbox vanished, say) arrive on its stderr.
++        if code == 126 || code == 125 || (code != 0 && output.is_empty() && !err.trim().is_empty()) {
++            output.push_str(err.trim());
++        }
++        // 124: `timeout` ran out; 137: killed after the grace period.
++        let timed_out = code == 124 || (code == 137 && elapsed >= timeout);
++        Ok(Exec { code: (!timed_out).then_some(code), output, timed_out, elapsed })
++    }
++
++    /// Ends every process of the sandbox's user. The sandbox's own main process goes
++    /// too, so it stops, and starts again fresh on next use.
++    async fn kill_all(&self, tg_id: i64) {
++        let args = Self::strings(&["exec", &container_name(tg_id), "kill", "-9", "-1"]);
++        let _ = self.docker(&args, None, Duration::from_secs(15)).await;
++    }
++
++    /// Writes a file into the workspace (a relative path) or anywhere the sandbox's user may write.
++    pub async fn write_file(&self, tg_id: i64, path: &str, data: &[u8]) -> Result<()> {
++        self.touch(tg_id);
++        let args = Self::strings(&[
++            "exec",
++            "-i",
++            &container_name(tg_id),
++            "sh",
++            "-c",
++            "umask 022; mkdir -p -- \"$(dirname -- \"$1\")\" && cat > \"$1\"",
++            "sh",
++            path,
++        ]);
++        let (code, _, err) = self.docker(&args, Some(data), Duration::from_secs(120)).await?;
++        if code != 0 {
++            bail!("{}", err.trim());
++        }
++        Ok(())
++    }
++
++    /// Reads a file from the sandbox, refusing ones larger than `max` bytes.
++    pub async fn read_file(&self, tg_id: i64, path: &str, max: u64) -> Result<Vec<u8>> {
++        self.touch(tg_id);
++        let script = "[ -f \"$1\" ] || exit 3; s=$(stat -c %s -- \"$1\"); [ \"$s\" -le \"$2\" ] || { echo \"$s\" >&2; exit 4; }; cat -- \"$1\"";
++        let args = Self::strings(&["exec", &container_name(tg_id), "sh", "-c", script, "sh", path, &max.to_string()]);
++        let (code, out, err) = self.docker(&args, None, Duration::from_secs(120)).await?;
++        match code {
++            0 if out.len() as u64 <= max => Ok(out),
++            0 => Err(FileError::TooBig(out.len() as u64).into()),
++            3 => Err(FileError::Missing.into()),
++            4 => Err(FileError::TooBig(err.trim().parse().unwrap_or(0)).into()),
++            _ => bail!("{}", err.trim()),
++        }
++    }
++
++    /// The workspace's files by path, `(bytes, path)`, without hidden ones and
++    /// `node_modules`, at most `limit`; and how many there are in all.
++    pub async fn list_files(&self, tg_id: i64, limit: usize) -> Result<(Vec<(u64, String)>, usize)> {
++        self.touch(tg_id);
++        let args = Self::strings(&[
++            "exec",
++            &container_name(tg_id),
++            "find",
++            WORKDIR,
++            "-mindepth",
++            "1",
++            "-not",
++            "-path",
++            "*/.*",
++            "-not",
++            "-path",
++            "*/node_modules/*",
++            "-type",
++            "f",
++            "-printf",
++            "%s %P\\n",
++        ]);
++        let (code, out, err) = self.docker(&args, None, Duration::from_secs(60)).await?;
++        if code != 0 {
++            bail!("{}", err.trim());
++        }
++        let mut files: Vec<(u64, String)> = String::from_utf8_lossy(&out)
++            .lines()
++            .filter_map(|l| l.split_once(' ').and_then(|(n, p)| Some((n.parse().ok()?, p.to_string()))))
++            .collect();
++        let total = files.len();
++        files.sort_by(|a, b| a.1.cmp(&b.1));
++        files.truncate(limit);
++        Ok((files, total))
++    }
++
++    /// How much the workspace holds, in MB.
++    pub async fn disk_used_mb(&self, tg_id: i64) -> Result<u64> {
++        let out = self.docker_ok(&Self::strings(&["exec", &container_name(tg_id), "du", "-sm", WORKDIR])).await?;
++        out.split_whitespace().next().and_then(|n| n.parse().ok()).context("du gave no size")
++    }
++
++    /// Deletes the sandbox and every file in it.
++    pub async fn reset(&self, tg_id: i64) -> Result<()> {
++        self.used.lock().unwrap().remove(&tg_id);
++        let _ =
++            self.docker(&Self::strings(&["rm", "-f", &container_name(tg_id)]), None, Duration::from_secs(60)).await?;
++        let (code, _, err) = self
++            .docker(&Self::strings(&["volume", "rm", "-f", &volume_name(tg_id)]), None, Duration::from_secs(60))
++            .await?;
++        if code != 0 {
++            bail!("removing the workspace failed: {}", err.trim());
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn cfg(internet: bool) -> SandboxConfig {
++        SandboxConfig {
++            image: "monad-agent:latest".into(),
++            runtime: None,
++            internet,
++            cpus: 1.0,
++            memory_mb: 1024,
++            pids: 256,
++            disk_mb: 2048,
++            cmd_timeout: Duration::from_secs(120),
++            max_running: 10,
++            idle_stop: Duration::from_secs(900),
++        }
++    }
++
++    fn has(args: &[String], pair: &[&str]) -> bool {
++        args.windows(pair.len()).any(|w| w.iter().zip(pair).all(|(a, b)| a == b))
++    }
++
++    #[test]
++    fn sandboxes_are_locked_down() {
++        let a = run_args(&cfg(false), 42);
++        assert!(has(&a, &["--name", "monad-agent-42"]));
++        assert!(has(&a, &["--network", "none"]));
++        assert!(has(&a, &["--cap-drop", "ALL"]));
++        assert!(has(&a, &["--security-opt", "no-new-privileges"]));
++        assert!(has(&a, &["--memory", "1024m", "--memory-swap", "1024m"]));
++        assert!(has(&a, &["--pids-limit", "256"]));
++        assert!(has(&a, &["--user", "1000:1000"]));
++        assert!(has(&a, &["-v", "monad-ws-42:/workspace"]));
++        assert!(a.contains(&"--read-only".to_string()));
++        assert!(!a.iter().any(|s| s == "--privileged" || s.contains("docker.sock")));
++
++        let mut with = cfg(true);
++        with.runtime = Some("runsc".into());
++        let a = run_args(&with, 42);
++        assert!(has(&a, &["--network", "bridge"]));
++        assert!(has(&a, &["--runtime", "runsc"]));
++    }
++}
+diff --git a/src/tg.rs b/src/tg.rs
+index 2a7a624..2bc5351 100644
+--- a/src/tg.rs
++++ b/src/tg.rs
+@@ -113,6 +113,7 @@ pub struct PhotoSize {
+ pub struct Document {
+     pub file_id: String,
+     pub file_unique_id: String,
++    pub file_name: Option<String>,
+     pub mime_type: Option<String>,
+     pub file_size: Option<i64>,
+ }
+@@ -315,6 +316,48 @@ impl Tg {
+         Ok(())
+     }
+ 
++    /// Sends an HTML message with inline buttons and returns its id, to edit it later.
++    pub async fn send_menu_id(&self, chat_id: i64, html: &str, kb: &Keyboard) -> Result<i64> {
++        let sent: Value = self
++            .call(
++                "sendMessage",
++                json!({
++                    "chat_id": chat_id,
++                    "text": html,
++                    "parse_mode": "HTML",
++                    "link_preview_options": { "is_disabled": true },
++                    "reply_markup": markup(kb),
++                }),
++            )
++            .await?;
++        sent["message_id"].as_i64().ok_or_else(|| anyhow::anyhow!("sendMessage returned no message_id"))
++    }
++
++    /// Uploads a file to the chat (bots may send up to 50 MB).
++    pub async fn send_document(&self, chat_id: i64, name: &str, data: Vec<u8>, caption: Option<&str>) -> Result<()> {
++        let mut form = reqwest::multipart::Form::new()
++            .text("chat_id", chat_id.to_string())
++            .part("document", reqwest::multipart::Part::bytes(data).file_name(name.to_string()));
++        if let Some(c) = caption {
++            form = form.text("caption", c.chars().take(1024).collect::<String>());
++        }
++        let resp: ApiResponse<Value> = self
++            .http
++            .post(format!("{}/sendDocument", self.base))
++            .multipart(form)
++            .timeout(Duration::from_secs(300))
++            .send()
++            .await
++            .map_err(reqwest::Error::without_url)?
++            .json()
++            .await
++            .map_err(reqwest::Error::without_url)?;
++        if !resp.ok {
++            bail!("sendDocument failed: {}", resp.description.unwrap_or_else(|| "unknown error".into()));
++        }
++        Ok(())
++    }
++
+     /// Replaces a menu message's text and buttons in place.
+     pub async fn edit_menu(&self, chat_id: i64, message_id: i64, html: &str, kb: &Keyboard) -> Result<()> {
+         let result = self
+diff --git a/src/ui.rs b/src/ui.rs
+index df9614f..9141aad 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -99,12 +99,15 @@ fn menu_body(user: &User, cfg: &Config) -> Screen {
+             ("effort", effort_label(t, user.effort.as_deref())),
+         ],
+     );
+-    let kb = vec![
++    let mut kb = vec![
+         vec![btn(t.b_model, "ml:0"), btn(t.b_effort, "e")],
+         vec![btn(t.b_usage, "u:7"), btn(t.b_topup, "t")],
+         vec![btn(t.b_keys, "a"), btn(t.b_connect, "gm")],
+         vec![btn(t.b_settings, "s"), btn(t.b_new, "new")],
+     ];
++    if cfg.agent.is_some() {
++        kb.insert(0, vec![btn(t.b_agent, "ag")]);
++    }
+     Screen { html: body, kb }
+ }
+ 
+@@ -341,6 +344,23 @@ fn tool_buttons(t: &Text) -> Keyboard {
+     buttons.chunks(2).map(<[_]>::to_vec).collect()
+ }
+ 
++/// What agent mode is, with its buttons.
++pub fn agent_screen(t: &Text, html: String) -> Screen {
++    let kb = vec![
++        vec![btn(t.b_files, "ag:files"), btn(t.b_agent_reset, "ag:reset")],
++        vec![btn(t.b_back_chat, "ag:off")],
++    ];
++    Screen { html, kb }
++}
++
++/// Asks before the agent's sandbox and every file in it are deleted.
++pub fn agent_reset_confirm(t: &Text) -> Screen {
++    Screen {
++        html: t.agent_reset_confirm.to_string(),
++        kb: vec![vec![btn(t.b_reset_yes, "ag:RESET")], vec![btn(t.b_cancel, "ag:files")]],
++    }
++}
++
+ pub fn guide_menu(t: &Text, has_fresh_key: bool) -> Screen {
+     let note = if has_fresh_key { t.guide_fresh } else { t.guide_need_key };
+     let mut kb = tool_buttons(t);
+@@ -421,6 +441,7 @@ mod tests {
+             show_cost: true,
+             lang_choice: None,
+             banned: false,
++            agent_mode: false,
+             lang,
+             telegram_lang: None,
+         }
+diff --git a/src/wui.rs b/src/wui.rs
+index 91b021e..7b9e30a 100644
+--- a/src/wui.rs
++++ b/src/wui.rs
+@@ -72,7 +72,7 @@ pub fn home(user: &User, cfg: &Config, spent_7d: i64, keys: i64) -> Value {
+     let t = user.lang.t();
+     let model = user.model.as_deref().unwrap_or(&cfg.default_model);
+     let spent = format!("{} · {}", fmt_usd(spent_7d), period(t, 7));
+-    json!({
++    let mut screen = json!({
+         "a": "h",
+         // The service's name stands over the balance.
+         "hero": hero(user, &clip(&cfg.brand, 32)),
+@@ -89,7 +89,12 @@ pub fn home(user: &User, cfg: &Config, spent_7d: i64, keys: i64) -> Value {
+                 nav("s", t.w_settings, None, "s"),
+             ], None),
+         ],
+-    })
++    });
++    if cfg.agent.is_some() {
++        let on = if user.agent_mode { t.on } else { t.off };
++        screen["g"].as_array_mut().unwrap().insert(0, group(None, vec![nav("c", t.w_agent, Some(on), "ag")], None));
++    }
++    screen
+ }
+ 
+ pub fn models(listings: &[Listing], user: &User, cfg: &Config, page: usize) -> Value {
+@@ -435,6 +440,7 @@ mod tests {
+             show_cost: true,
+             lang_choice: None,
+             banned: false,
++            agent_mode: false,
+             lang,
+             telegram_lang: None,
+         }
+-- 
+2.43.0
+
