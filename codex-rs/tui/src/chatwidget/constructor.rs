@@ -41,7 +41,7 @@ impl ChatWidget {
         let mut config = config;
         config.model = model.clone();
         let prevent_idle_sleep = config.features.enabled(Feature::PreventIdleSleep);
-        let placeholder = PLACEHOLDER.replace("Codex", codex_model_provider_info::product_name());
+        let placeholder = PLACEHOLDER.replace("MONAD", codex_model_provider_info::product_name());
         let side_placeholder = SIDE_PLACEHOLDER.to_string();
 
         let model_override = model.as_deref();
